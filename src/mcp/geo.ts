@@ -1,53 +1,203 @@
+import mhDistrictBoundaries from './data/mhDistrictBoundaries.json';
 import { DISTRICT_ALIASES, MH_DISTRICTS, type DistrictRecord } from './data/mhDistricts';
 
 export const MH_BOUNDS = {
   south: 15.6,
   west: 72.6,
   north: 22.1,
-  east: 80.9,
+  east: 80.95,
 } as const;
 
-const EARTH_RADIUS_KM = 6371.0088;
+export type GeoPosition = [number, number];
+export type GeoLinearRing = GeoPosition[];
+export type GeoPolygonCoords = GeoLinearRing[];
 
-export function toRadians(deg: number): number {
-  return (deg * Math.PI) / 180;
+export interface DistrictGeoPolygon {
+  type: 'Polygon';
+  coordinates: GeoPolygonCoords;
+}
+
+export interface DistrictGeoMultiPolygon {
+  type: 'MultiPolygon';
+  coordinates: GeoPolygonCoords[];
+}
+
+export type DistrictGeometry = DistrictGeoPolygon | DistrictGeoMultiPolygon;
+
+export interface IndexedDistrictBoundary {
+  id: string;
+  name: string;
+  district: DistrictRecord;
+  bbox: [number, number, number, number]; // [minLon, minLat, maxLon, maxLat]
+  centroid_lat: number;
+  centroid_lon: number;
+  geometry: DistrictGeometry;
+}
+
+const DISTRICT_BY_ID = new Map<string, DistrictRecord>(MH_DISTRICTS.map((d) => [d.id, d]));
+
+interface BoundaryJsonFeature {
+  properties: {
+    id: string;
+    name: string;
+    bbox: [number, number, number, number];
+    centroid_lat: number;
+    centroid_lon: number;
+  };
+  geometry: DistrictGeometry;
+}
+
+interface BoundaryJsonCollection {
+  metadata: {
+    source: string;
+    license: string;
+    retrieved_at: string;
+    district_count: number;
+  };
+  features: BoundaryJsonFeature[];
+}
+
+const RAW_BOUNDARIES = mhDistrictBoundaries as unknown as BoundaryJsonCollection;
+
+export const MH_BOUNDARY_METADATA = RAW_BOUNDARIES.metadata;
+
+export const MH_DISTRICT_BOUNDARIES: ReadonlyArray<IndexedDistrictBoundary> = RAW_BOUNDARIES.features
+  .map((f) => {
+    const district = DISTRICT_BY_ID.get(f.properties.id);
+    if (!district) return null;
+    return {
+      id: f.properties.id,
+      name: f.properties.name,
+      district,
+      bbox: f.properties.bbox,
+      centroid_lat: f.properties.centroid_lat,
+      centroid_lon: f.properties.centroid_lon,
+      geometry: f.geometry,
+    };
+  })
+  .filter((x): x is IndexedDistrictBoundary => x !== null);
+
+/** Global bounding box across all 36 Maharashtra district polygons [minLon, minLat, maxLon, maxLat]. */
+const MH_UNION_BBOX: [number, number, number, number] = MH_DISTRICT_BOUNDARIES.reduce(
+  (acc, b) => [
+    Math.min(acc[0], b.bbox[0]),
+    Math.min(acc[1], b.bbox[1]),
+    Math.max(acc[2], b.bbox[2]),
+    Math.max(acc[3], b.bbox[3]),
+  ],
+  [Infinity, Infinity, -Infinity, -Infinity]
+);
+
+/** Check whether point (lon, lat) lies on segment (x1,y1)-(x2,y2) within epsilon. */
+function pointOnSegment(
+  lon: number,
+  lat: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): boolean {
+  const eps = 1e-10;
+  const cross = (lat - y1) * (x2 - x1) - (lon - x1) * (y2 - y1);
+  if (Math.abs(cross) > eps) return false;
+  const minX = Math.min(x1, x2) - eps;
+  const maxX = Math.max(x1, x2) + eps;
+  const minY = Math.min(y1, y2) - eps;
+  const maxY = Math.max(y1, y2) + eps;
+  return lon >= minX && lon <= maxX && lat >= minY && lat <= maxY;
+}
+
+/** Ray-casting point-in-ring test (inclusive of boundary edges). */
+export function pointInRing(lon: number, lat: number, ring: ReadonlyArray<GeoPosition>): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    if (pointOnSegment(lon, lat, xi, yi, xj, yj)) {
+      return true;
+    }
+    const intersect =
+      yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Point-in-polygon test supporting GeoJSON Polygon and MultiPolygon geometries with interior holes.
+ * A point is inside a polygon if it is inside the exterior ring (index 0) and outside all hole rings (index 1+).
+ */
+export function pointInPolygon(lat: number, lon: number, geometry: DistrictGeometry): boolean {
+  const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+  for (const rings of polygons) {
+    if (rings.length === 0) continue;
+    if (!pointInRing(lon, lat, rings[0])) continue;
+    let inHole = false;
+    for (let h = 1; h < rings.length; h++) {
+      if (pointInRing(lon, lat, rings[h])) {
+        inHole = true;
+        break;
+      }
+    }
+    if (!inHole) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve the exact Maharashtra district containing (lat, lon) via bounding-box pre-filter
+ * and real 36-district GeoJSON polygon inclusion (with MultiPolygon & hole support).
+ * Returns null if the point lies outside all 36 Maharashtra districts.
+ */
+export function resolveDistrictByPoint(
+  lat: number,
+  lon: number
+): { district: DistrictRecord; method: 'polygon' } | null {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (
+    lon < MH_UNION_BBOX[0] ||
+    lon > MH_UNION_BBOX[2] ||
+    lat < MH_UNION_BBOX[1] ||
+    lat > MH_UNION_BBOX[3]
+  ) {
+    return null;
+  }
+
+  for (const entry of MH_DISTRICT_BOUNDARIES) {
+    const [minLon, minLat, maxLon, maxLat] = entry.bbox;
+    if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+    if (pointInPolygon(lat, lon, entry.geometry)) {
+      return { district: entry.district, method: 'polygon' };
+    }
+  }
+  return null;
+}
+
+/**
+ * Exact Maharashtra state membership check backed by the union of all 36 real ADM2 district polygons.
+ */
+export function isPointInMaharashtra(lat: number, lon: number): boolean {
+  return resolveDistrictByPoint(lat, lon) !== null;
+}
+
+/**
+ * Check whether coordinates fall inside Maharashtra's real 36-district union polygon.
+ */
+export function isWithinMaharashtraBounds(lat: number, lon: number): boolean {
+  return isPointInMaharashtra(lat, lon);
 }
 
 export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const dLat = toRadians(lat2 - lat1);
-  const dLon = toRadians(lon2 - lon1);
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371.0088;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
   const a =
     Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRadians(lat1)) * Math.cos(toRadians(lat2)) * Math.sin(dLon / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(a)));
-}
-
-export function isWithinMaharashtraBounds(lat: number, lon: number): boolean {
-  return (
-    Number.isFinite(lat) &&
-    Number.isFinite(lon) &&
-    lat >= MH_BOUNDS.south &&
-    lat <= MH_BOUNDS.north &&
-    lon >= MH_BOUNDS.west &&
-    lon <= MH_BOUNDS.east
-  );
-}
-
-export function computeBoundingBox(
-  lat: number,
-  lon: number,
-  radiusKm: number
-): [number, number, number, number] {
-  const clampedRadius = Math.max(0.25, Math.min(radiusKm, 50));
-  const deltaLat = clampedRadius / 111.32;
-  const cosLat = Math.max(0.1, Math.cos(toRadians(lat)));
-  const deltaLon = clampedRadius / (111.32 * cosLat);
-  return [
-    roundCoord(lat - deltaLat),
-    roundCoord(lon - deltaLon),
-    roundCoord(lat + deltaLat),
-    roundCoord(lon + deltaLon),
-  ];
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 export function roundCoord(value: number, decimals = 5): number {
@@ -55,41 +205,92 @@ export function roundCoord(value: number, decimals = 5): number {
   return Math.round(value * factor) / factor;
 }
 
-export interface StencilCoords {
-  label: 'center' | 'north' | 'south' | 'east' | 'west';
-  lat: number;
-  lon: number;
+/** Compute [south, west, north, east] bounding box around a point for a radius in km. */
+export function computeBbox(
+  lat: number,
+  lon: number,
+  radiusKm: number
+): [number, number, number, number] {
+  const safeR = Math.max(0.25, Math.min(50, radiusKm));
+  const dLat = safeR / 111.32;
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const dLon = safeR / (111.32 * cosLat);
+  return [
+    Number((lat - dLat).toFixed(5)),
+    Number((lon - dLon).toFixed(5)),
+    Number((lat + dLat).toFixed(5)),
+    Number((lon + dLon).toFixed(5)),
+  ];
 }
 
+export const computeBoundingBox = computeBbox;
+
+/** Build a 5-point elevation stencil (center, N, S, E, W) at offsetMeters (default 500 m). */
 export function buildFivePointStencil(
   lat: number,
   lon: number,
   offsetMeters = 500
-): StencilCoords[] {
-  const offsetKm = offsetMeters / 1000;
-  const dLat = offsetKm / 111.32;
-  const dLon = offsetKm / (111.32 * Math.max(0.1, Math.cos(toRadians(lat))));
+): Array<{ label: 'center' | 'north' | 'south' | 'east' | 'west'; lat: number; lon: number }> {
+  const dLat = offsetMeters / 111320;
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const dLon = offsetMeters / (111320 * cosLat);
   return [
-    { label: 'center', lat: roundCoord(lat), lon: roundCoord(lon) },
-    { label: 'north', lat: roundCoord(lat + dLat), lon: roundCoord(lon) },
-    { label: 'south', lat: roundCoord(lat - dLat), lon: roundCoord(lon) },
-    { label: 'east', lat: roundCoord(lat), lon: roundCoord(lon + dLon) },
-    { label: 'west', lat: roundCoord(lat), lon: roundCoord(lon - dLon) },
+    { label: 'center', lat: Number(lat.toFixed(5)), lon: Number(lon.toFixed(5)) },
+    { label: 'north', lat: Number((lat + dLat).toFixed(5)), lon: Number(lon.toFixed(5)) },
+    { label: 'south', lat: Number((lat - dLat).toFixed(5)), lon: Number(lon.toFixed(5)) },
+    { label: 'east', lat: Number(lat.toFixed(5)), lon: Number((lon + dLon).toFixed(5)) },
+    { label: 'west', lat: Number(lat.toFixed(5)), lon: Number((lon - dLon).toFixed(5)) },
   ];
 }
 
-export function degreesToCardinal(deg: number): string {
-  const normalized = ((deg % 360) + 360) % 360;
+export function aspectToCardinal(deg: number): string {
   const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-  return dirs[Math.round(normalized / 45) % 8];
+  const norm = ((deg % 360) + 360) % 360;
+  return dirs[Math.round(norm / 45) % 8];
+}
+
+/**
+ * Compute Horn-like central-difference terrain slope (degrees), aspect (degrees clockwise from N),
+ * and local relief from the 5-point elevation stencil [center, north, south, east, west].
+ */
+export function computeSlopeAspectFromStencil(
+  elevations: [number, number, number, number, number],
+  offsetMeters = 500
+): {
+  elevation_m: number;
+  slope_deg: number;
+  aspect_deg: number;
+  aspect_cardinal: string;
+  relief_m: number;
+} {
+  const [center, north, south, east, west] = elevations;
+  const dzDy = (north - south) / (2 * offsetMeters); // +north
+  const dzDx = (east - west) / (2 * offsetMeters); // +east
+  const gradient = Math.hypot(dzDx, dzDy);
+  const slopeDeg = (Math.atan(gradient) * 180) / Math.PI;
+
+  // Downhill direction vector is (-dzDx, -dzDy). Clockwise angle from North (+y): atan2(-dzDx, -dzDy)
+  let aspectDeg = (Math.atan2(-dzDx, -dzDy) * 180) / Math.PI;
+  if (aspectDeg < 0) aspectDeg += 360;
+  if (gradient < 1e-6) aspectDeg = 0;
+
+  const relief = Math.max(...elevations) - Math.min(...elevations);
+
+  return {
+    elevation_m: Number(center.toFixed(1)),
+    slope_deg: Number(slopeDeg.toFixed(1)),
+    aspect_deg: Number(aspectDeg.toFixed(1)),
+    aspect_cardinal: aspectToCardinal(aspectDeg),
+    relief_m: Number(relief.toFixed(1)),
+  };
 }
 
 export function computeSlopeAndAspect(
-  centerElev: number,
-  northElev: number,
-  southElev: number,
-  eastElev: number,
-  westElev: number,
+  center: number,
+  north: number,
+  south: number,
+  east: number,
+  west: number,
   offsetMeters = 500
 ): {
   slope_deg: number;
@@ -97,90 +298,175 @@ export function computeSlopeAndAspect(
   aspect_cardinal: string;
   relief_m: number;
 } {
-  const run = offsetMeters * 2;
-  const dzDy = (northElev - southElev) / run;
-  const dzDx = (eastElev - westElev) / run;
-  const gradient = Math.hypot(dzDx, dzDy);
-  const slopeDeg = Math.round(((Math.atan(gradient) * 180) / Math.PI) * 10) / 10;
-
-  // Aspect points downhill: opposite of uphill gradient (dzDx, dzDy)
-  let aspectDeg = 0;
-  if (gradient > 1e-6) {
-    const rad = Math.atan2(-dzDx, -dzDy);
-    aspectDeg = Math.round((((rad * 180) / Math.PI + 360) % 360) * 10) / 10;
-  }
-
-  const all = [centerElev, northElev, southElev, eastElev, westElev];
-  const reliefM = Math.round((Math.max(...all) - Math.min(...all)) * 10) / 10;
-
+  const res = computeSlopeAspectFromStencil([center, north, south, east, west], offsetMeters);
   return {
-    slope_deg: slopeDeg,
-    aspect_deg: aspectDeg,
-    aspect_cardinal: gradient <= 1e-6 ? 'Flat' : degreesToCardinal(aspectDeg),
-    relief_m: reliefM,
+    slope_deg: res.slope_deg,
+    aspect_deg: res.aspect_deg,
+    aspect_cardinal: res.aspect_cardinal,
+    relief_m: res.relief_m,
   };
 }
 
-export type ParsedQuery =
+/**
+ * Maharashtra India Post PIN code prefixes:
+ * 400xxx–402xxx (Mumbai, Thane, Palghar, Raigad) and 410xxx–445xxx (rest of Maharashtra).
+ * Excludes Goa (403xxx) and Madhya Pradesh / Chhattisgarh (450xxx–499xxx).
+ */
+export const MAHARASHTRA_PIN_REGEX = /^(40[0-2]|4[1-4]\d)\d{3}$/;
+
+export function isMaharashtraPinCode(input: string): boolean {
+  return MAHARASHTRA_PIN_REGEX.test(input.trim());
+}
+
+/** Parse user input as lat,lon coordinates, 6-digit Maharashtra PIN code, or free-text place name. */
+export function parsePlaceOrCoords(
+  input: string
+):
   | { kind: 'coords'; lat: number; lon: number }
   | { kind: 'pin'; pin: string }
-  | { kind: 'place'; query: string };
+  | { kind: 'place'; query: string } {
+  const trimmed = input.trim();
 
-export function parsePlaceOrCoords(raw: string): ParsedQuery {
-  const trimmed = raw.trim();
-  const coordMatch = trimmed.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  // Check Maharashtra 6-digit PIN code (400-402, 410-445)
+  if (MAHARASHTRA_PIN_REGEX.test(trimmed)) {
+    return { kind: 'pin', pin: trimmed };
+  }
+
+  // Check coordinate pair: "18.76363, 73.45275" or "18.76363 73.45275"
+  const coordMatch = trimmed.match(/^(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)$/);
   if (coordMatch) {
     const lat = Number(coordMatch[1]);
     const lon = Number(coordMatch[2]);
     if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
-      return { kind: 'coords', lat: roundCoord(lat), lon: roundCoord(lon) };
+      return { kind: 'coords', lat, lon };
     }
   }
-  const pinMatch = trimmed.match(/^(4\d{5})$/);
-  if (pinMatch) {
-    return { kind: 'pin', pin: pinMatch[1] };
-  }
+
   return { kind: 'place', query: trimmed };
 }
 
 export function normalizeDistrictKey(name: string): string {
-  const cleaned = name
+  return name
     .toLowerCase()
     .replace(/\bdistrict\b/g, '')
-    .replace(/\btaluka\b/g, '')
+    .replace(/\bdivision\b/g, '')
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
-  return DISTRICT_ALIASES[cleaned] ?? cleaned;
 }
 
-export function matchDistrictByName(name: string): DistrictRecord | null {
-  if (!name) return null;
-  const key = normalizeDistrictKey(name);
-  const direct = MH_DISTRICTS.find((d) => d.id === key || normalizeDistrictKey(d.name) === key);
-  if (direct) return direct;
-  const lower = name.toLowerCase();
-  for (const [alias, targetId] of Object.entries(DISTRICT_ALIASES)) {
-    if (lower.includes(alias)) {
-      return MH_DISTRICTS.find((d) => d.id === targetId) ?? null;
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface DistrictNameCandidate {
+  term: string;
+  regex: RegExp;
+  district: DistrictRecord;
+}
+
+const EXACT_NAME_LOOKUP = new Map<string, DistrictRecord>();
+const WORD_BOUNDARY_CANDIDATES: DistrictNameCandidate[] = [];
+
+{
+  const seenTerms = new Set<string>();
+  const addCandidate = (term: string, district: DistrictRecord) => {
+    const clean = term.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!clean || seenTerms.has(clean)) return;
+    seenTerms.add(clean);
+    WORD_BOUNDARY_CANDIDATES.push({
+      term: clean,
+      regex: new RegExp(`(?:^|[^a-z0-9])${escapeRegex(clean)}(?:$|[^a-z0-9])`, 'i'),
+      district,
+    });
+  };
+
+  for (const d of MH_DISTRICTS) {
+    EXACT_NAME_LOOKUP.set(d.id, d);
+    EXACT_NAME_LOOKUP.set(normalizeDistrictKey(d.name), d);
+    addCandidate(d.name, d);
+    if (d.id.includes('_')) {
+      addCandidate(d.id.replace(/_/g, ' '), d);
     }
   }
-  return (
-    MH_DISTRICTS.find((d) => lower.includes(d.name.toLowerCase())) ?? null
-  );
+
+  for (const [alias, targetId] of Object.entries(DISTRICT_ALIASES)) {
+    const dist = DISTRICT_BY_ID.get(targetId);
+    if (!dist) continue;
+    EXACT_NAME_LOOKUP.set(normalizeDistrictKey(alias), dist);
+    addCandidate(alias, dist);
+  }
+
+  // Longest candidate first so "Mumbai Suburban" matches before "Mumbai"
+  // and "Chhatrapati Sambhajinagar" matches before "Sambhajinagar".
+  WORD_BOUNDARY_CANDIDATES.sort((a, b) => b.term.length - a.term.length);
 }
 
+/**
+ * Match a district name or address string to a Maharashtra district:
+ * 1. Exact normalized match first (rejecting "Navi Mumbai", which spans Thane & Raigad and must resolve by point).
+ * 2. Word-boundary whole-token matching sorted longest-first, after stripping "Navi Mumbai" so it never triggers Mumbai City.
+ */
+export function matchDistrictByName(name: string): DistrictRecord | null {
+  if (!name || !name.trim()) return null;
+
+  const trimmedLower = name.trim().toLowerCase().replace(/\s+/g, ' ');
+  // Navi Mumbai spans Thane and Raigad districts and must be resolved by coordinates, never by name.
+  if (trimmedLower === 'navi mumbai' || trimmedLower === 'navi mumbai, maharashtra') {
+    return null;
+  }
+
+  const normalizedKey = normalizeDistrictKey(name);
+  if (normalizedKey === 'navi_mumbai') {
+    return null;
+  }
+
+  // 1. Exact normalized match
+  const exact = EXACT_NAME_LOOKUP.get(normalizedKey);
+  if (exact) return exact;
+
+  // 2. Strip "Navi Mumbai" before whole-token matching so addresses like
+  //    "Navi Mumbai, Thane District, Maharashtra" or "Kharghar, Navi Mumbai, Raigad"
+  //    resolve to Thane/Raigad instead of falsely matching the "mumbai" alias.
+  const sanitized = trimmedLower.replace(/\bnavi\s+mumbai\b/gi, ' ').replace(/\s+/g, ' ').trim();
+  if (!sanitized) return null;
+
+  // Check exact match again after stripping "Navi Mumbai" (e.g. if only a district name remained)
+  const sanitizedKey = normalizeDistrictKey(sanitized);
+  const exactAfterStrip = EXACT_NAME_LOOKUP.get(sanitizedKey);
+  if (exactAfterStrip) return exactAfterStrip;
+
+  // 3. Word-boundary matching, longest term first
+  for (const candidate of WORD_BOUNDARY_CANDIDATES) {
+    if (candidate.regex.test(sanitized)) {
+      return candidate.district;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Explicitly labelled fallback that finds the nearest district polygon centroid.
+ * Do NOT use this to silently assign districts for points inside or outside Maharashtra;
+ * prefer resolveDistrictByPoint(lat, lon).
+ */
 export function findNearestDistrict(lat: number, lon: number): {
   district: DistrictRecord;
   distance_km: number;
+  method: 'nearest_centroid';
 } {
   let best = MH_DISTRICTS[0];
-  let bestDist = Number.POSITIVE_INFINITY;
+  let bestDist = Infinity;
   for (const d of MH_DISTRICTS) {
-    const dist = haversineKm(lat, lon, d.lat, d.lon);
+    const dist = haversineKm(lat, lon, d.centroid_lat, d.centroid_lon);
     if (dist < bestDist) {
       bestDist = dist;
       best = d;
     }
   }
-  return { district: best, distance_km: Math.round(bestDist * 10) / 10 };
+  return {
+    district: best,
+    distance_km: Number(bestDist.toFixed(1)),
+    method: 'nearest_centroid',
+  };
 }

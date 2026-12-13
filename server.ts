@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GOV_DATASET_CATALOG } from './src/mcp/catalog';
@@ -12,16 +13,27 @@ import {
 import { buildAreaProfile } from './src/mcp/layers';
 import { generateStandaloneMapHtml, inspectGeoJsonPayload } from './src/mcp/mapBuilder';
 import { executeMcpTool, handleMcpJsonRpc, MCP_TOOLS } from './src/mcp/registry';
+import { createOriginHostGuard } from './src/mcp/security';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
-const IS_PROD = process.env.NODE_ENV === 'production';
+function getCliArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  return idx !== -1 && idx + 1 < process.argv.length ? process.argv[idx + 1] : undefined;
+}
+
+const PORT = Number(getCliArg('--port') ?? process.env.PORT) || 3000;
+const HOST = process.env.HOST?.trim() || getCliArg('--host')?.trim() || '127.0.0.1';
+const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+
+  const originHostGuard = createOriginHostGuard();
+  app.use('/mcp', originHostGuard);
+  app.use('/api', originHostGuard);
 
   // Standard MCP JSON-RPC 2.0 Streamable HTTP endpoint
   app.post('/mcp', async (req, res) => {
@@ -257,15 +269,20 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distFromBundle = path.resolve(__dirname, '..', 'dist');
+    const distDir = fs.existsSync(path.join(distFromBundle, 'index.html'))
+      ? distFromBundle
+      : path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    process.stderr.write(`Maharashtra Geo-Intelligence MCP listening on http://0.0.0.0:${PORT}\n`);
+  app.listen(PORT, HOST, () => {
+    process.stderr.write(
+      `Maharashtra Geo-Intelligence MCP listening on http://${HOST}:${PORT} (${IS_PROD ? 'production' : 'development'})\n`
+    );
   });
 }
 

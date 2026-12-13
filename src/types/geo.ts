@@ -18,7 +18,8 @@ export type DataKind =
   | 'climatology'
   | 'mapped'
   | 'cited'
-  | 'inferred';
+  | 'inferred'
+  | 'snapshot';
 
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
 
@@ -200,8 +201,18 @@ export interface MapMarker {
   lon: number;
 }
 
+export interface DistrictSummary {
+  district_id: string;
+  district_name: string;
+  division: string;
+  resolution_method: 'polygon';
+}
+
 export interface AreaProfile {
   place: PlaceCandidate;
+  district_summary?: DistrictSummary | null;
+  is_snapshot?: boolean;
+  snapshot_captured_at?: string;
   radius_km: number;
   generated_at: string;
   duration_ms: number;

@@ -562,15 +562,6 @@ export function sampleRealTerrestrialField(
       if (val > maxIntensity) maxIntensity = val;
     }
 
-    // Real local mineral / quarry pins from live OSM Overpass or district profile
-    for (const m of profile.markers) {
-      if (m.layer === 'minerals') {
-        const d2 = distSqKm(lat, lon, m.lat, m.lon);
-        const val = 0.52 * Math.exp(-d2 / 36);
-        if (val > maxIntensity) maxIntensity = val;
-      }
-    }
-
     return clamp01(maxIntensity);
   }
 
@@ -589,7 +580,7 @@ export function sampleRealTerrestrialField(
       }
     }
     for (const m of profile.markers) {
-      if (m.layer === 'surface_water' || m.layer === 'groundwater') {
+      if (m.layer === 'surface_water') {
         const d2 = distSqKm(lat, lon, m.lat, m.lon);
         reservoirBoost = Math.max(reservoirBoost, 0.20 * Math.exp(-d2 / 14));
       }

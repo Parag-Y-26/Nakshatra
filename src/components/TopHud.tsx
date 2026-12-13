@@ -1,8 +1,9 @@
 import { Compass, Loader2, MapPin, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { AreaProfile, PlaceCandidate } from '../types/geo';
+import { QUICK_PICK_LOCATIONS, type QuickPickKey } from '../mcp/presets';
 
-export type PresetKey = 'waksai' | 'chandrapur' | 'ratnagiri';
+export type PresetKey = QuickPickKey;
 
 interface TopHudProps {
   profile: AreaProfile;
@@ -19,11 +20,7 @@ interface TopHudProps {
   onOpenInsights: () => void;
 }
 
-const PRESET_CARDS: Array<{ key: PresetKey; title: string; sub: string }> = [
-  { key: 'waksai', title: 'Waksai', sub: 'Pune · Western Ghats' },
-  { key: 'chandrapur', title: 'Chandrapur', sub: 'Vidarbha · Minerals' },
-  { key: 'ratnagiri', title: 'Ratnagiri', sub: 'Konkan · Coastal' },
-];
+const QUICK_PICK_CARDS = Object.values(QUICK_PICK_LOCATIONS);
 
 export function TopHud({
   profile,
@@ -52,6 +49,10 @@ export function TopHud({
   const elev = profile.terrain.value?.elevation_m;
   const aqiVal = profile.layers.aqi.value;
   const windVal = profile.layers.wind.value;
+  const isSnapshot = Boolean(profile.is_snapshot);
+  const snapshotDate =
+    profile.snapshot_captured_at ||
+    (profile.generated_at ? profile.generated_at.slice(0, 10) : 'unknown date');
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,6 +116,15 @@ export function TopHud({
           </span>
         </button>
 
+        {isSnapshot && (
+          <div
+            data-testid="static-snapshot-badge"
+            className="mt-1.5 flex items-center justify-center rounded-full border border-amber-300 bg-amber-50/95 px-3 py-1 text-[11px] font-medium text-amber-900 shadow-xs backdrop-blur-md"
+          >
+            Static example — captured {snapshotDate}, not live
+          </div>
+        )}
+
         {/* Spotlight Dropdown */}
         {spotlightOpen && (
           <div
@@ -168,14 +178,20 @@ export function TopHud({
               </div>
             )}
 
-            <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Maharashtra presets">
-              {PRESET_CARDS.map((p) => {
+            <div className="mb-1.5 text-[11px] font-medium text-[#6c7380]">
+              Quick picks (triggers live fetch)
+            </div>
+            <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Maharashtra quick picks">
+              {QUICK_PICK_CARDS.map((p) => {
                 const isActive = activePreset === p.key;
                 return (
                   <button
                     key={p.key}
                     type="button"
-                    onClick={() => onSelectPreset(p.key)}
+                    onClick={() => {
+                      setQuery(p.coordsQuery);
+                      onSelectPreset(p.key);
+                    }}
                     className={`cursor-pointer rounded-[8px] border px-2.5 py-2 text-left transition-colors duration-150 ${
                       isActive
                         ? 'border-[#1d4ed8] bg-[#e8efff]'
@@ -185,7 +201,7 @@ export function TopHud({
                     <span className="block text-[12.5px] font-semibold text-[#141619]">
                       {p.title}
                     </span>
-                    <span className="mt-0.5 block text-[11px] text-[#6c7380]">{p.sub}</span>
+                    <span className="mt-0.5 block text-[11px] text-[#6c7380]">{p.subtitle}</span>
                   </button>
                 );
               })}
@@ -204,7 +220,7 @@ export function TopHud({
         <span className="flex flex-col items-start leading-[1.15]">
           <span className="text-[10.5px] text-[#6c7380]">Elevation</span>
           <span className="text-[12.5px] font-semibold text-[#141619]">
-            {elev !== undefined ? `${elev} m` : 'N/A'}
+            {elev !== undefined ? `${elev} m` : '—'}
           </span>
         </span>
         <span className="flex flex-col items-start leading-[1.15]">
@@ -212,7 +228,7 @@ export function TopHud({
           <span className="text-[12.5px] font-semibold text-[#141619]">
             {aqiVal?.eaqi !== null && aqiVal?.eaqi !== undefined
               ? `${aqiVal.eaqi} ${aqiVal.status_label}`
-              : 'N/A'}
+              : '—'}
           </span>
         </span>
         <span className="flex flex-col items-start leading-[1.15]">
@@ -220,7 +236,7 @@ export function TopHud({
           <span className="text-[12.5px] font-semibold text-[#141619]">
             {windVal?.speed_10m_kmh !== null && windVal?.speed_10m_kmh !== undefined
               ? `${windVal.speed_10m_kmh} km/h`
-              : 'N/A'}
+              : '—'}
           </span>
         </span>
       </button>

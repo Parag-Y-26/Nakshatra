@@ -16,7 +16,11 @@ import {
   type ExtraOverlayId,
 } from './mcp/layerApis';
 import { buildProfileGeoJson, type GeoJsonFeatureCollection } from './mcp/mapBuilder';
-import { GOLDEN_PRESETS, LAYER_META } from './mcp/presets';
+import {
+  createEmptyProfile,
+  LAYER_META,
+  QUICK_PICK_LOCATIONS,
+} from './mcp/presets';
 import { getLayerLegendScale } from './mcp/spatialFields';
 import type { DrawnSquareBounds } from './mcp/terrain3d';
 import { InsightsSheet } from './components/InsightsSheet';
@@ -59,8 +63,8 @@ const INITIAL_SELECTED_APIS: Record<LayerId, string> = Object.fromEntries(
 ) as Record<LayerId, string>;
 
 export default function App() {
-  const [profile, setProfile] = useState<AreaProfile>(GOLDEN_PRESETS.waksai);
-  const [activePreset, setActivePreset] = useState<PresetKey | null>('waksai');
+  const [profile, setProfile] = useState<AreaProfile>(() => createEmptyProfile());
+  const [activePreset, setActivePreset] = useState<PresetKey | null>(null);
   const [openSheet, setOpenSheet] = useState<SheetId>(null);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
@@ -269,31 +273,27 @@ export default function App() {
 
   const handleSelectPreset = useCallback(
     (key: PresetKey) => {
+      const pick = QUICK_PICK_LOCATIONS[key];
       setActivePreset(key);
-      setProfile(GOLDEN_PRESETS[key]);
       setCandidates([]);
       setSpotlightOpen(false);
-      showToast(`Loaded ${GOLDEN_PRESETS[key].place.short_name}`);
+      void fetchLiveProfile(pick.coordsQuery, pick.title);
     },
-    [showToast]
+    [fetchLiveProfile]
   );
+
+  // Auto-fetch the default Maharashtra location live on initial boot (zero hard-coded telemetry)
+  const didBootFetchRef = useRef(false);
+  useEffect(() => {
+    if (didBootFetchRef.current) return;
+    didBootFetchRef.current = true;
+    const initial = QUICK_PICK_LOCATIONS.waksai;
+    setActivePreset('waksai');
+    void fetchLiveProfile(initial.coordsQuery, initial.title);
+  }, [fetchLiveProfile]);
 
   const handleSearchQuery = useCallback(
     async (query: string) => {
-      const lower = query.toLowerCase();
-      if (lower === 'waksai' || lower === 'waksai, maharashtra') {
-        handleSelectPreset('waksai');
-        return;
-      }
-      if (lower === 'chandrapur' || lower === 'chandrapur, maharashtra') {
-        handleSelectPreset('chandrapur');
-        return;
-      }
-      if (lower === 'ratnagiri' || lower === 'ratnagiri, maharashtra') {
-        handleSelectPreset('ratnagiri');
-        return;
-      }
-
       setActivePreset(null);
       setIsLoading(true);
       try {
@@ -319,7 +319,7 @@ export default function App() {
         showToast('Geocoder unavailable — click directly on the map');
       }
     },
-    [fetchLiveProfile, handleSelectPreset, showToast]
+    [fetchLiveProfile, showToast]
   );
 
   const handleSelectCandidate = useCallback(

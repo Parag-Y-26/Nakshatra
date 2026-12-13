@@ -28,15 +28,19 @@ import {
   type RawNasaPower,
   type RawOpenMeteoWeather,
 } from './clients';
+import type { DistrictRecord } from './data/mhDistricts';
 import { MH_MINERALS_36 } from './data/mhMinerals';
 import { MH_SOIL_BY_DISTRICT } from './data/mhSoilByDistrict';
 import {
   buildFivePointStencil,
   computeSlopeAndAspect,
-  findNearestDistrict,
-  matchDistrictByName,
+  resolveDistrictByPoint,
 } from './geo';
-import { GOLDEN_PRESETS, PRIVACY_NOTICE } from './presets';
+import { PRIVACY_NOTICE } from './presets';
+
+function resolveDistrictForPoint(place: PlaceCandidate): DistrictRecord | null {
+  return resolveDistrictByPoint(place.lat, place.lon)?.district ?? null;
+}
 
 export function classifyEaqiLabel(eaqi: number | null): string {
   if (eaqi === null) return 'Unknown';
@@ -115,20 +119,11 @@ export async function resolvePlace(
   placeOrCoords: string,
   radiusKm = 2
 ): Promise<{ place: PlaceCandidate; candidates: PlaceCandidate[]; warnings: string[] }> {
-  const lower = placeOrCoords.trim().toLowerCase();
-  if (lower === 'waksai' || lower.startsWith('waksai,')) {
-    return { place: GOLDEN_PRESETS.waksai.place, candidates: [GOLDEN_PRESETS.waksai.place], warnings: [] };
-  }
-  if (lower === 'chandrapur' || lower.startsWith('chandrapur,')) {
-    return { place: GOLDEN_PRESETS.chandrapur.place, candidates: [GOLDEN_PRESETS.chandrapur.place], warnings: [] };
-  }
-  if (lower === 'ratnagiri' || lower.startsWith('ratnagiri,')) {
-    return { place: GOLDEN_PRESETS.ratnagiri.place, candidates: [GOLDEN_PRESETS.ratnagiri.place], warnings: [] };
-  }
-
   const res = await geocodeMaharashtra(placeOrCoords, radiusKm);
   if (res.candidates.length === 0) {
-    throw new Error(`No Maharashtra location found for "${placeOrCoords}". Try a district, town, 6-digit PIN, or lat,lon.`);
+    throw new Error(
+      `No Maharashtra location found for "${placeOrCoords}". Try a district, town, 6-digit PIN, or lat,lon.`
+    );
   }
   return { place: res.candidates[0], candidates: res.candidates, warnings: res.warnings };
 }
@@ -354,8 +349,27 @@ export function buildRainfallLayer(
 
 export function buildGroundwaterLayer(place: PlaceCandidate): LayerResult<GroundwaterValue> {
   const now = new Date().toISOString();
-  const dist =
-    matchDistrictByName(place.district) ?? findNearestDistrict(place.lat, place.lon).district;
+  const dist = resolveDistrictForPoint(place);
+  if (!dist) {
+    return {
+      layer: 'groundwater',
+      status: 'no_data',
+      summary: 'Coordinates fall outside Maharashtra — no GSDA district aquifer assigned',
+      value: null,
+      provenance: {
+        source: 'GSDA Maharashtra / CGWB Aquifer Registry',
+        url: 'https://nwdp.nwic.gov.in/',
+        kind: 'cited',
+        retrieved_at: now,
+        as_of: null,
+        license: 'NDSAP India',
+        confidence: 'low',
+      },
+      warnings: [
+        `Coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; district-keyed groundwater metadata was not assigned.`,
+      ],
+    };
+  }
   return {
     layer: 'groundwater',
     status: 'partial',
@@ -385,9 +399,46 @@ export function buildGroundwaterLayer(place: PlaceCandidate): LayerResult<Ground
 
 export function buildMineralsLayer(place: PlaceCandidate): LayerResult<MineralsValue> {
   const now = new Date().toISOString();
-  const dist =
-    matchDistrictByName(place.district) ?? findNearestDistrict(place.lat, place.lon).district;
-  const entry = MH_MINERALS_36[dist.id] ?? MH_MINERALS_36.pune;
+  const dist = resolveDistrictForPoint(place);
+  if (!dist) {
+    return {
+      layer: 'minerals',
+      status: 'no_data',
+      summary: 'Coordinates fall outside Maharashtra — no DGM Maharashtra mineral belt assigned',
+      value: null,
+      provenance: {
+        source: 'DGM Maharashtra, IBM Yearbook & GSI Bhukosh',
+        url: 'https://mahadgm.gov.in/',
+        kind: 'cited',
+        retrieved_at: now,
+        as_of: 'DGM/IBM Registry',
+        license: 'Government of Maharashtra Public Reference',
+        confidence: 'low',
+      },
+      warnings: [
+        `Coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; district-keyed mineral belt data was not assigned.`,
+      ],
+    };
+  }
+  const entry = MH_MINERALS_36[dist.id];
+  if (!entry) {
+    return {
+      layer: 'minerals',
+      status: 'no_data',
+      summary: `No mineral registry record for ${dist.name}`,
+      value: null,
+      provenance: {
+        source: 'DGM Maharashtra, IBM Yearbook & GSI Bhukosh',
+        url: 'https://mahadgm.gov.in/',
+        kind: 'cited',
+        retrieved_at: now,
+        as_of: 'DGM/IBM Registry',
+        license: 'Government of Maharashtra Public Reference',
+        confidence: 'low',
+      },
+      warnings: [`No mineral record found for district "${dist.id}".`],
+    };
+  }
   return {
     layer: 'minerals',
     status: 'ok',
@@ -529,13 +580,32 @@ export async function buildSoilLayer(
   providerMode: 'soilgrids_open_meteo' | 'nbss_district' = 'soilgrids_open_meteo'
 ): Promise<LayerResult<SoilValue>> {
   const now = new Date().toISOString();
-  const dist =
-    matchDistrictByName(place.district) ?? findNearestDistrict(place.lat, place.lon).district;
-  const fallback = MH_SOIL_BY_DISTRICT[dist.id] ?? MH_SOIL_BY_DISTRICT.pune;
+  const dist = resolveDistrictForPoint(place);
+  const fallback = dist ? MH_SOIL_BY_DISTRICT[dist.id] ?? null : null;
   const moisture = wx?.data.soil_moisture_0_to_1cm ?? null;
   const temp0 = wx?.data.soil_temperature_0cm ?? null;
 
   if (providerMode === 'nbss_district') {
+    if (!dist || !fallback) {
+      return {
+        layer: 'soil',
+        status: 'no_data',
+        summary: 'Coordinates fall outside Maharashtra — no NBSS&LUP Maharashtra district soil fallback assigned',
+        value: null,
+        provenance: {
+          source: 'NBSS&LUP 36-District Soil Survey + Open-Meteo Soil',
+          url: 'https://api.open-meteo.com/v1/forecast',
+          kind: 'inferred',
+          retrieved_at: now,
+          as_of: wx?.data.time ?? null,
+          license: 'CC BY 4.0 / Public Reference',
+          confidence: 'low',
+        },
+        warnings: [
+          `Coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; district soil survey fallback was not assigned.`,
+        ],
+      };
+    }
     return {
       layer: 'soil',
       status: 'ok',
@@ -575,8 +645,16 @@ export async function buildSoilLayer(
       sg.data.clay_pct,
       sg.data.sand_pct,
       sg.data.ph,
-      dist.division
+      dist?.division ?? 'Outside Maharashtra'
     );
+    const warnings = [
+      'Maharashtra soil class (Regur/Lateritic/Loam) is inferred from 0–5 cm texture; SoilGrids does not directly classify regional soil series.',
+    ];
+    if (!dist) {
+      warnings.push(
+        `Coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; SoilGrids point data returned without Maharashtra district classification.`
+      );
+    }
     return {
       layer: 'soil',
       status: 'ok',
@@ -585,7 +663,9 @@ export async function buildSoilLayer(
       }`,
       value: {
         inferred_class: inferred,
-        texture_label: fallback.texture_label,
+        texture_label:
+          fallback?.texture_label ??
+          `Clay ${sg.data.clay_pct ?? 'N/A'}% · Sand ${sg.data.sand_pct ?? 'N/A'}% · Silt ${sg.data.silt_pct ?? 'N/A'}%`,
         clay_pct: sg.data.clay_pct,
         sand_pct: sg.data.sand_pct,
         silt_pct: sg.data.silt_pct,
@@ -605,11 +685,47 @@ export async function buildSoilLayer(
         confidence: 'low',
         stale: sg.stale,
       },
-      warnings: [
-        'Maharashtra soil class (Regur/Lateritic/Loam) is inferred from 0–5 cm texture; SoilGrids does not directly classify regional soil series.',
-      ],
+      warnings,
     };
   } catch {
+    if (!dist || !fallback) {
+      return {
+        layer: 'soil',
+        status: moisture !== null ? 'partial' : 'no_data',
+        summary:
+          moisture !== null
+            ? `Outside Maharashtra · live Open-Meteo surface moisture ${moisture} m³/m³ only`
+            : 'SoilGrids unavailable and coordinates fall outside Maharashtra',
+        value:
+          moisture !== null
+            ? {
+                inferred_class: 'Outside Maharashtra (no district fallback)',
+                texture_label: 'Unavailable (SoilGrids offline, outside Maharashtra)',
+                clay_pct: null,
+                sand_pct: null,
+                silt_pct: null,
+                ph: null,
+                soc_g_kg: null,
+                moisture_m3_m3: moisture,
+                temp_0cm_c: temp0,
+                data_tier: 'open_meteo_only',
+              }
+            : null,
+        provenance: {
+          source: 'Open-Meteo Surface Soil (SoilGrids unavailable)',
+          url: 'https://api.open-meteo.com/v1/forecast',
+          kind: 'modeled',
+          retrieved_at: now,
+          as_of: wx?.data.time ?? null,
+          license: 'CC BY 4.0',
+          confidence: 'low',
+        },
+        warnings: [
+          `SoilGrids v2.0 unavailable and coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; no district soil fallback was assigned.`,
+        ],
+      };
+    }
+
     return {
       layer: 'soil',
       status: 'partial',
@@ -649,19 +765,27 @@ export function buildSurfaceWaterLayer(
   overpass: { data: OverpassCombinedResult; stale: boolean } | null
 ): LayerResult<SurfaceWaterValue> {
   const now = new Date().toISOString();
-  const dist =
-    matchDistrictByName(place.district) ?? findNearestDistrict(place.lat, place.lon).district;
+  const dist = resolveDistrictForPoint(place);
+  const basinLabel = dist ? dist.river_basin : 'Outside Maharashtra (no Maharashtra basin assigned)';
+  const outOfStateWarnings = dist
+    ? []
+    : [
+        `Coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; Maharashtra river basin metadata was not assigned.`,
+      ];
+
   if (!overpass) {
     return {
       layer: 'surface_water',
-      status: 'partial',
-      summary: `${dist.river_basin} · Overpass timed out`,
-      value: {
-        summary: `${dist.river_basin} (OSM waterbody query timed out)`,
-        counts: { rivers_streams: 0, dams_reservoirs: 0, lakes_wetlands: 0, canals: 0 },
-        basin_note: dist.river_basin,
-        features: [],
-      },
+      status: dist ? 'partial' : 'no_data',
+      summary: `${basinLabel} · Overpass timed out`,
+      value: dist
+        ? {
+            summary: `${dist.river_basin} (OSM waterbody query timed out)`,
+            counts: { rivers_streams: 0, dams_reservoirs: 0, lakes_wetlands: 0, canals: 0 },
+            basin_note: dist.river_basin,
+            features: [],
+          }
+        : null,
       provenance: {
         source: 'India-WRIS Basin Registry (OSM Overpass timed out)',
         url: 'https://overpass-api.de/api/interpreter',
@@ -671,7 +795,10 @@ export function buildSurfaceWaterLayer(
         license: 'ODbL 1.0',
         confidence: 'low',
       },
-      warnings: ['OSM Overpass timed out; returned district river basin metadata.'],
+      warnings: [
+        'OSM Overpass timed out.',
+        ...outOfStateWarnings,
+      ],
     };
   }
   const { counts, features } = overpass.data.surface_water;
@@ -682,15 +809,15 @@ export function buildSurfaceWaterLayer(
     status: total > 0 ? 'ok' : 'partial',
     summary:
       total > 0
-        ? `${total} water features mapped in ${dist.river_basin}`
-        : `${dist.river_basin} (no named water features inside radius)`,
+        ? `${total} water features mapped in ${basinLabel}`
+        : `${basinLabel} (no named water features inside radius)`,
     value: {
       summary:
         total > 0
-          ? `${counts.rivers_streams} rivers/streams, ${counts.dams_reservoirs} dams/reservoirs, ${counts.lakes_wetlands} lakes/wetlands, ${counts.canals} canals in ${dist.river_basin}.`
-          : `Located in ${dist.river_basin}; inspect ISRO Bhuvan waterbody overlay.`,
+          ? `${counts.rivers_streams} rivers/streams, ${counts.dams_reservoirs} dams/reservoirs, ${counts.lakes_wetlands} lakes/wetlands, ${counts.canals} canals in ${basinLabel}.`
+          : `Located in ${basinLabel}; inspect ISRO Bhuvan waterbody overlay.`,
       counts,
-      basin_note: dist.river_basin,
+      basin_note: basinLabel,
       features,
     },
     provenance: {
@@ -700,10 +827,13 @@ export function buildSurfaceWaterLayer(
       retrieved_at: now,
       as_of: now,
       license: 'ODbL 1.0',
-      confidence: total > 0 ? 'high' : 'medium',
+      confidence: !dist ? 'low' : total > 0 ? 'high' : 'medium',
       stale: overpass.stale,
     },
-    warnings: overpass.stale ? ['Served stale cached surface water data.'] : [],
+    warnings: [
+      ...(overpass.stale ? ['Served stale cached surface water data.'] : []),
+      ...outOfStateWarnings,
+    ],
   };
 }
 
@@ -714,8 +844,28 @@ export async function buildCropsLayer(
   elevationM: number
 ): Promise<LayerResult<CropsValue>> {
   const now = new Date().toISOString();
-  const dist =
-    matchDistrictByName(place.district) ?? findNearestDistrict(place.lat, place.lon).district;
+  const dist = resolveDistrictForPoint(place);
+  if (!dist) {
+    return {
+      layer: 'crops',
+      status: 'no_data',
+      summary: 'Coordinates fall outside Maharashtra — no Maharashtra agro-climatic zone assigned',
+      value: null,
+      provenance: {
+        source: 'Agro-Climatic Rule Inference (NASA POWER + Soil)',
+        url: 'https://data.gov.in/',
+        kind: 'inferred',
+        retrieved_at: now,
+        as_of: null,
+        license: 'GODL / Derived Open Rules',
+        confidence: 'low',
+      },
+      warnings: [
+        `Coordinates (${place.lat}, ${place.lon}) are outside all 36 Maharashtra district polygons; district-keyed crop suitability and Agmarknet mandi lookups were skipped.`,
+      ],
+    };
+  }
+
   const inferred = inferCropSuitability(
     annualMm,
     monsoonPct,
@@ -791,6 +941,15 @@ export async function buildAreaProfile(
   const started = Date.now();
   const clampedRadius = Math.max(0.5, Math.min(radiusKm, 15));
   const { place } = await resolvePlace(placeOrCoords, clampedRadius);
+  const resolvedDist = resolveDistrictByPoint(place.lat, place.lon);
+  const districtSummary = resolvedDist
+    ? {
+        district_id: resolvedDist.district.id,
+        district_name: resolvedDist.district.name,
+        division: resolvedDist.district.division,
+        resolution_method: resolvedDist.method,
+      }
+    : null;
 
   // Run independent upstream calls concurrently with return-settled resilience
   const [terrainSettled, aqiSettled, wxSettled, nasaSettled, overpassSettled] =
@@ -830,6 +989,8 @@ export async function buildAreaProfile(
     ),
   ]);
 
+  // Only located OSM/mapped vector features emit map markers; district-level layers
+  // (groundwater, minerals, crops, soil-district) never emit markers at invented offsets.
   const markers: MapMarker[] = [];
   const featureCap = detail ? 12 : 5;
 
@@ -849,29 +1010,6 @@ export async function buildAreaProfile(
     });
   }
 
-  // Reference pins for regional district layers
-  markers.push({
-    layer: 'groundwater',
-    name: `${place.district} GSDA Aquifer Zone`,
-    category: 'aquifer',
-    lat: Number((place.lat + 0.0065).toFixed(5)),
-    lon: Number((place.lon - 0.0065).toFixed(5)),
-  });
-  markers.push({
-    layer: 'minerals',
-    name: minerals.value?.belt ?? `${place.district} Mineral Belt`,
-    category: 'minerals',
-    lat: Number((place.lat - 0.007).toFixed(5)),
-    lon: Number((place.lon + 0.008).toFixed(5)),
-  });
-  markers.push({
-    layer: 'crops',
-    name: `${place.district} Agro-Climatic Zone`,
-    category: 'cropland',
-    lat: Number((place.lat - 0.0085).toFixed(5)),
-    lon: Number((place.lon - 0.005).toFixed(5)),
-  });
-
   if (!detail) {
     // Compact mode trims long feature arrays inside individual layers for LLM context budget
     if (infra.value) infra.value.features = infra.value.features.slice(0, 4);
@@ -881,6 +1019,7 @@ export async function buildAreaProfile(
 
   return {
     place,
+    district_summary: districtSummary,
     radius_km: clampedRadius,
     generated_at: new Date().toISOString(),
     duration_ms: Date.now() - started,

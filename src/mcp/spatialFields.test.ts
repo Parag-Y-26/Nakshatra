@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { LiveSpatialGrid } from '../types/geo.ts';
 import { isPointInMaharashtra } from './data/mhGeoAtlas.ts';
-import { GOLDEN_PRESETS } from './presets.ts';
+import { EXAMPLE_SNAPSHOTS } from './presets.ts';
 import {
   AQI_COLOR_STOPS,
   bilinearSampleLiveGrid,
@@ -48,7 +48,7 @@ test('isPointInMaharashtra strictly excludes Arabian Sea and includes real Mahar
 });
 
 test('terrestrial overlays return null over Arabian Sea (zero ocean bleed) and real mineral belts on land', () => {
-  const profile = GOLDEN_PRESETS.waksai;
+  const profile = EXAMPLE_SNAPSHOTS.waksai;
 
   // Arabian Sea must be completely masked out
   for (const layer of ['minerals', 'groundwater', 'soil', 'crops', 'forest'] as const) {
@@ -62,6 +62,25 @@ test('terrestrial overlays return null over Arabian Sea (zero ocean bleed) and r
   // Pune Deccan Trap basalt has no major metallic deposit -> clean low baseline
   const puneMinerals = sampleRealTerrestrialField('minerals', 18.52, 73.85, profile);
   assert.ok(puneMinerals !== null && puneMinerals <= 0.12, `expected low basalt baseline in Pune, got ${puneMinerals}`);
+
+  // Even if a profile contained stray district markers, spatialFields must NOT synthesize fake hotspots from them
+  const profileWithStrayMarkers = {
+    ...profile,
+    markers: [
+      { layer: 'minerals' as const, name: 'Fake offset', category: 'minerals', lat: 18.52, lon: 73.85 },
+      { layer: 'groundwater' as const, name: 'Fake offset', category: 'aquifer', lat: 18.52, lon: 73.85 },
+    ],
+  };
+  assert.equal(
+    sampleRealTerrestrialField('minerals', 18.52, 73.85, profileWithStrayMarkers),
+    puneMinerals,
+    'minerals marker must not boost mineral field'
+  );
+  assert.equal(
+    sampleRealTerrestrialField('groundwater', 18.52, 73.85, profileWithStrayMarkers),
+    sampleRealTerrestrialField('groundwater', 18.52, 73.85, profile),
+    'groundwater marker must not boost groundwater field'
+  );
 
   // Real documented deposits must register strongly
   const surjagarh = sampleRealTerrestrialField('minerals', 19.63, 80.32, profile);
@@ -96,7 +115,7 @@ test('bilinearSampleLiveGrid interpolates exact corner and midpoint values on a 
 });
 
 test('all spatial field samplers stay strictly earth-fixed (zoom-invariant) across district/town zooms', () => {
-  const profile = GOLDEN_PRESETS.waksai;
+  const profile = EXAMPLE_SNAPSHOTS.waksai;
   const lat = 18.768;
   const lon = 73.441;
 

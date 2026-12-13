@@ -17,12 +17,12 @@ import {
 import { geoCache, nominatimSemaphore, overpassSemaphore, TTL_MS } from './cache';
 import {
   computeBoundingBox,
-  findNearestDistrict,
   haversineKm,
-  isWithinMaharashtraBounds,
+  isPointInMaharashtra,
   matchDistrictByName,
   MH_BOUNDS,
   parsePlaceOrCoords,
+  resolveDistrictByPoint,
   roundCoord,
 } from './geo';
 import { MH_DISTRICTS } from './data/mhDistricts';
@@ -93,24 +93,43 @@ export async function geocodeMaharashtra(
   const warnings: string[] = [];
 
   if (parsed.kind === 'coords') {
-    const { district, distance_km } = findNearestDistrict(parsed.lat, parsed.lon);
-    if (!isWithinMaharashtraBounds(parsed.lat, parsed.lon)) {
+    const resolved = resolveDistrictByPoint(parsed.lat, parsed.lon);
+    if (!resolved) {
       warnings.push(
-        `Coordinates (${parsed.lat}, ${parsed.lon}) fall outside Maharashtra bounding box; district matched by nearest centroid (${district.name}, ${distance_km} km).`
+        `Coordinates (${parsed.lat}, ${parsed.lon}) fall outside all 36 Maharashtra district polygons; no Maharashtra district assigned.`
       );
+      return {
+        candidates: [
+          {
+            display_name: `${parsed.lat}, ${parsed.lon} (Outside Maharashtra)`,
+            short_name: `Pinned (${parsed.lat.toFixed(4)}, ${parsed.lon.toFixed(4)})`,
+            district: 'Outside Maharashtra',
+            division: 'Outside Maharashtra',
+            lat: parsed.lat,
+            lon: parsed.lon,
+            bbox: computeBoundingBox(parsed.lat, parsed.lon, radiusKm),
+            source: 'Direct Coordinates (Outside Maharashtra)',
+            confidence: 'low',
+          },
+        ],
+        stale: false,
+        warnings,
+      };
     }
+
+    const { district } = resolved;
     return {
       candidates: [
         {
-          display_name: `${parsed.lat}, ${parsed.lon} (near ${district.name}, Maharashtra)`,
+          display_name: `${parsed.lat}, ${parsed.lon} (${district.name} District, Maharashtra)`,
           short_name: `Pinned (${parsed.lat.toFixed(4)}, ${parsed.lon.toFixed(4)})`,
           district: district.name,
           division: district.division,
           lat: parsed.lat,
           lon: parsed.lon,
           bbox: computeBoundingBox(parsed.lat, parsed.lon, radiusKm),
-          source: 'Direct Coordinates + Nearest District Resolver',
-          confidence: isWithinMaharashtraBounds(parsed.lat, parsed.lon) ? 'high' : 'low',
+          source: 'Direct Coordinates + 36-District Polygon Resolver',
+          confidence: 'high',
         },
       ],
       stale: false,
@@ -118,7 +137,7 @@ export async function geocodeMaharashtra(
     };
   }
 
-  const cacheKey = `geocode:${placeOrCoords.trim().toLowerCase()}`;
+  const cacheKey = `geocode:${placeOrCoords.trim().toLowerCase()}:r=${radiusKm}`;
 
   if (parsed.kind === 'pin') {
     try {
@@ -130,7 +149,7 @@ export async function geocodeMaharashtra(
           }>
         >(`https://api.postalpincode.in/pincode/${parsed.pin}`, 7000);
         const po = pinResp?.[0]?.PostOffice?.find(
-          (p) => (p.State || '').toLowerCase() === 'maharashtra'
+          (p) => (p.State || '').trim().toLowerCase() === 'maharashtra'
         );
         if (!po) {
           throw new Error(`PIN ${parsed.pin} not found in Maharashtra`);
@@ -138,34 +157,45 @@ export async function geocodeMaharashtra(
         const matchedDist = matchDistrictByName(po.District);
         // Refine coordinates via Nominatim for the post office name
         const q = `${po.Name}, ${po.District}, Maharashtra, India`;
-        const nomItems = await nominatimSearch(q);
-        if (nomItems.length > 0) {
-          return nomItems;
+        const nomResult = await nominatimSearch(q, radiusKm);
+        const validNom = nomResult.candidates.filter((c) => isPointInMaharashtra(c.lat, c.lon));
+        if (validNom.length > 0) {
+          return { candidates: validNom, warnings: nomResult.warnings };
         }
-        if (matchedDist) {
-          return [
-            {
-              display_name: `${po.Name} (PIN ${parsed.pin}), ${matchedDist.name}, Maharashtra`,
-              short_name: `${po.Name}, ${matchedDist.name}`,
-              district: matchedDist.name,
-              division: matchedDist.division,
-              lat: matchedDist.lat,
-              lon: matchedDist.lon,
-              bbox: computeBoundingBox(matchedDist.lat, matchedDist.lon, radiusKm),
-              source: 'India Post PIN API + District Centroid',
-              confidence: 'medium' as const,
-            },
-          ];
+        if (matchedDist && isPointInMaharashtra(matchedDist.headquarters_lat, matchedDist.headquarters_lon)) {
+          return {
+            candidates: [
+              {
+                display_name: `${po.Name} (PIN ${parsed.pin}), ${matchedDist.name}, Maharashtra`,
+                short_name: `${po.Name}, ${matchedDist.name}`,
+                district: matchedDist.name,
+                division: matchedDist.division,
+                lat: matchedDist.headquarters_lat,
+                lon: matchedDist.headquarters_lon,
+                bbox: computeBoundingBox(
+                  matchedDist.headquarters_lat,
+                  matchedDist.headquarters_lon,
+                  radiusKm
+                ),
+                source: 'India Post PIN API + District Headquarters',
+                confidence: 'medium' as const,
+              },
+            ],
+            warnings: nomResult.warnings,
+          };
         }
-        throw new Error(`Could not resolve coordinates for PIN ${parsed.pin}`);
+        throw new Error(`Could not resolve Maharashtra coordinates for PIN ${parsed.pin}`);
       });
       return {
-        candidates: cached.value,
+        candidates: cached.value.candidates,
         stale: cached.stale,
-        warnings: cached.stale ? ['Served stale geocoding cache'] : [],
+        warnings: [
+          ...cached.value.warnings,
+          ...(cached.stale ? ['Served stale geocoding cache'] : []),
+        ],
       };
     } catch {
-      warnings.push(`PIN ${parsed.pin} lookup failed; falling back to district matcher.`);
+      warnings.push(`PIN ${parsed.pin} lookup failed or is not in Maharashtra.`);
     }
   }
 
@@ -173,45 +203,62 @@ export async function geocodeMaharashtra(
   const directDistrict = matchDistrictByName(placeOrCoords);
   try {
     const cached = await geoCache.getOrFetch(cacheKey, TTL_MS.GEOCODE, async () => {
-      const items = await nominatimSearch(placeOrCoords);
-      if (items.length > 0) return items;
-      if (directDistrict) {
-        return [
-          {
-            display_name: `${directDistrict.name} District, ${directDistrict.division} Division, Maharashtra`,
-            short_name: `${directDistrict.name}, ${directDistrict.division}`,
-            district: directDistrict.name,
-            division: directDistrict.division,
-            lat: directDistrict.lat,
-            lon: directDistrict.lon,
-            bbox: computeBoundingBox(directDistrict.lat, directDistrict.lon, radiusKm),
-            source: 'Built-in 36-District Centroid Registry',
-            confidence: 'medium' as const,
-          },
-        ];
+      const nomResult = await nominatimSearch(placeOrCoords, radiusKm);
+      if (nomResult.candidates.length > 0) {
+        return nomResult;
       }
-      return [];
+      if (directDistrict) {
+        return {
+          candidates: [
+            {
+              display_name: `${directDistrict.name} Headquarters, ${directDistrict.division} Division, Maharashtra`,
+              short_name: `${directDistrict.name}, ${directDistrict.division}`,
+              district: directDistrict.name,
+              division: directDistrict.division,
+              lat: directDistrict.headquarters_lat,
+              lon: directDistrict.headquarters_lon,
+              bbox: computeBoundingBox(
+                directDistrict.headquarters_lat,
+                directDistrict.headquarters_lon,
+                radiusKm
+              ),
+              source: 'Built-in 36-District Headquarters Registry',
+              confidence: 'medium' as const,
+            },
+          ],
+          warnings: nomResult.warnings,
+        };
+      }
+      return { candidates: [], warnings: nomResult.warnings };
     });
 
     return {
-      candidates: cached.value,
+      candidates: cached.value.candidates,
       stale: cached.stale,
-      warnings: cached.stale ? ['Served stale geocoding cache'] : warnings,
+      warnings: [
+        ...warnings,
+        ...cached.value.warnings,
+        ...(cached.stale ? ['Served stale geocoding cache'] : []),
+      ],
     };
   } catch {
     if (directDistrict) {
-      warnings.push('Nominatim unavailable; resolved via built-in 36-district centroid.');
+      warnings.push('Nominatim unavailable; resolved via built-in 36-district headquarters registry.');
       return {
         candidates: [
           {
-            display_name: `${directDistrict.name} District, ${directDistrict.division} Division, Maharashtra`,
+            display_name: `${directDistrict.name} Headquarters, ${directDistrict.division} Division, Maharashtra`,
             short_name: `${directDistrict.name}, ${directDistrict.division}`,
             district: directDistrict.name,
             division: directDistrict.division,
-            lat: directDistrict.lat,
-            lon: directDistrict.lon,
-            bbox: computeBoundingBox(directDistrict.lat, directDistrict.lon, radiusKm),
-            source: 'Built-in 36-District Centroid Registry',
+            lat: directDistrict.headquarters_lat,
+            lon: directDistrict.headquarters_lon,
+            bbox: computeBoundingBox(
+              directDistrict.headquarters_lat,
+              directDistrict.headquarters_lon,
+              radiusKm
+            ),
+            source: 'Built-in 36-District Headquarters Registry',
             confidence: 'medium',
           },
         ],
@@ -223,22 +270,37 @@ export async function geocodeMaharashtra(
     const fuzzy = MH_DISTRICTS.filter((d) =>
       d.name.toLowerCase().includes(placeOrCoords.trim().toLowerCase())
     ).map<PlaceCandidate>((d) => ({
-      display_name: `${d.name} District, ${d.division} Division, Maharashtra`,
+      display_name: `${d.name} Headquarters, ${d.division} Division, Maharashtra`,
       short_name: `${d.name}, ${d.division}`,
       district: d.name,
       division: d.division,
-      lat: d.lat,
-      lon: d.lon,
-      bbox: computeBoundingBox(d.lat, d.lon, radiusKm),
-      source: 'Built-in 36-District Centroid Registry',
+      lat: d.headquarters_lat,
+      lon: d.headquarters_lon,
+      bbox: computeBoundingBox(d.headquarters_lat, d.headquarters_lon, radiusKm),
+      source: 'Built-in 36-District Headquarters Registry',
       confidence: 'medium',
     }));
-    warnings.push('Nominatim geocoder unreachable; used local district matching.');
+    warnings.push('Nominatim geocoder unreachable; used local district headquarters matching.');
     return { candidates: fuzzy, stale: false, warnings };
   }
 }
 
-async function nominatimSearch(rawQuery: string): Promise<PlaceCandidate[]> {
+const SETTLEMENT_ADDRESS_TYPES = new Set([
+  'city',
+  'town',
+  'village',
+  'municipality',
+  'suburb',
+  'neighbourhood',
+  'hamlet',
+  'locality',
+  'quarter',
+]);
+
+async function nominatimSearch(
+  rawQuery: string,
+  radiusKm = 2
+): Promise<{ candidates: PlaceCandidate[]; warnings: string[] }> {
   return nominatimSemaphore.run(async () => {
     const q = rawQuery.toLowerCase().includes('maharashtra')
       ? rawQuery
@@ -246,42 +308,79 @@ async function nominatimSearch(rawQuery: string): Promise<PlaceCandidate[]> {
     const viewbox = `${MH_BOUNDS.west},${MH_BOUNDS.north},${MH_BOUNDS.east},${MH_BOUNDS.south}`;
     const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(
       q
-    )}&addressdetails=1&limit=5&viewbox=${viewbox}&bounded=1&countrycodes=in`;
+    )}&addressdetails=1&limit=8&viewbox=${viewbox}&bounded=1&countrycodes=in`;
 
     const items = await fetchJsonWithTimeout<
       Array<{
         lat: string;
         lon: string;
         display_name: string;
+        addresstype?: string;
+        type?: string;
+        category?: string;
         boundingbox?: [string, string, string, string];
         address?: Record<string, string>;
       }>
     >(url, 7000);
 
-    return items
-      .map((item): PlaceCandidate | null => {
-        const lat = roundCoord(Number(item.lat));
-        const lon = roundCoord(Number(item.lon));
-        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-        const addr = item.address ?? {};
-        const distGuess = addr.state_district || addr.county || addr.district || '';
-        const matched = matchDistrictByName(distGuess) ?? findNearestDistrict(lat, lon).district;
-        const placeLabel =
-          addr.village ||
-          addr.town ||
-          addr.city ||
-          addr.suburb ||
-          addr.municipality ||
-          rawQuery.split(',')[0].trim();
-        const bbox: [number, number, number, number] = item.boundingbox
+    const warnings: string[] = [];
+    const ranked: Array<{ candidate: PlaceCandidate; isSettlement: boolean }> = [];
+
+    for (const item of items) {
+      const lat = roundCoord(Number(item.lat));
+      const lon = roundCoord(Number(item.lon));
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
+      const addr = item.address ?? {};
+      // Require Nominatim address state to be Maharashtra
+      if ((addr.state || '').trim().toLowerCase() !== 'maharashtra') {
+        continue;
+      }
+
+      // Resolve district strictly via point-in-polygon against the 36 Maharashtra district polygons
+      const polyMatch = resolveDistrictByPoint(lat, lon);
+      if (!polyMatch) {
+        continue;
+      }
+      const matched = polyMatch.district;
+
+      // Cross-check Nominatim's reported district against polygon result; warn on disagreement
+      const distGuess = addr.state_district || addr.county || addr.district || '';
+      const nomMatched = distGuess ? matchDistrictByName(distGuess) : null;
+      if (nomMatched && nomMatched.id !== matched.id) {
+        const msg = `District cross-check discrepancy for "${item.display_name}": Nominatim reported "${distGuess}" (${nomMatched.name}), but point (${lat}, ${lon}) is inside ${matched.name} District polygon.`;
+        console.warn(`[maharashtra-geo-mcp] ${msg}`);
+        warnings.push(msg);
+      }
+
+      const addrType = (item.addresstype || item.type || '').toLowerCase();
+      const isSettlement =
+        SETTLEMENT_ADDRESS_TYPES.has(addrType) || item.category === 'place';
+
+      // If Nominatim returned a coarse administrative district boundary (e.g. "Ratnagiri" state_district
+      // at the polygon centroid) and no town coordinate is attached, keep track of it as non-settlement
+      // so settlement nodes (town/city/village) always sort ahead of district boundaries.
+      const placeLabel =
+        addr.village ||
+        addr.town ||
+        addr.city ||
+        addr.suburb ||
+        addr.municipality ||
+        rawQuery.split(',')[0].trim();
+
+      const bbox: [number, number, number, number] =
+        isSettlement && item.boundingbox
           ? [
               roundCoord(Number(item.boundingbox[0])),
               roundCoord(Number(item.boundingbox[2])),
               roundCoord(Number(item.boundingbox[1])),
               roundCoord(Number(item.boundingbox[3])),
             ]
-          : computeBoundingBox(lat, lon, 2);
-        return {
+          : computeBoundingBox(lat, lon, radiusKm);
+
+      ranked.push({
+        isSettlement,
+        candidate: {
           display_name: item.display_name,
           short_name:
             placeLabel.toLowerCase() === matched.name.toLowerCase()
@@ -292,11 +391,19 @@ async function nominatimSearch(rawQuery: string): Promise<PlaceCandidate[]> {
           lat,
           lon,
           bbox,
-          source: 'OpenStreetMap Nominatim',
-          confidence: isWithinMaharashtraBounds(lat, lon) ? 'high' : 'low',
-        };
-      })
-      .filter((x): x is PlaceCandidate => x !== null);
+          source: 'OpenStreetMap Nominatim + 36-District Polygon Resolver',
+          confidence: 'high',
+        },
+      });
+    }
+
+    // Prefer settlements (city/town/village/suburb) over coarse administrative district boundaries
+    ranked.sort((a, b) => Number(b.isSettlement) - Number(a.isSettlement));
+
+    return {
+      candidates: ranked.map((r) => r.candidate),
+      warnings,
+    };
   });
 }
 

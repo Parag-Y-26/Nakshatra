@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { GOLDEN_PRESETS } from './presets';
+import { EXAMPLE_SNAPSHOTS } from './presets';
 import {
   buildGridSampleCoordinates,
   buildGridSampleCoordinatesFromBounds,
