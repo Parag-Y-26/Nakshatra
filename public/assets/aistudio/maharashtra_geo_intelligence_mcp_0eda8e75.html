@@ -1,0 +1,1563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Maharashtra Geo-Intelligence MCP</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+<style>
+/*
+ * Hallmark Decision Stamp
+ * mode: redesign (sidebar-free floating dock + expandable sheets)
+ * direction: cartographic-daylight (warm-stone neutrals, single cobalt accent)
+ * genre: modern-minimal
+ * job: inspect 10 Maharashtra geographical layers and MCP JSON payloads over a full-bleed map
+ * shape: full-viewport canvas with floating ⌘K Spotlight pill, bottom floating dock, and expandable popovers
+ * signature: ⌘K Spotlight command pill + tactile Apple switches in a floating cartographic dock
+ * reflex-waivers: none
+ */
+
+:root {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  --bg: #f4f4f1;
+  --surface: rgba(255, 255, 255, 0.94);
+  --surface-solid: #ffffff;
+  --surface-muted: #f2f2ee;
+  --surface-hover: #eaeae5;
+
+  --ink: #141619;
+  --ink-secondary: #434954;
+  --ink-muted: #6c7380;
+
+  --border: rgba(20, 22, 25, 0.1);
+  --border-strong: rgba(20, 22, 25, 0.18);
+
+  --accent: #1d4ed8;
+  --accent-soft: #e8efff;
+  --accent-ink: #ffffff;
+
+  --switch-track: #d4d7dd;
+  --switch-thumb: #ffffff;
+
+  --layer-aqi: #dc2626;
+  --layer-wind: #0284c7;
+  --layer-rain: #2563eb;
+  --layer-gw: #0d9488;
+  --layer-minerals: #b45309;
+  --layer-infra: #4f46e5;
+  --layer-forest: #15803d;
+  --layer-soil: #854d0e;
+  --layer-water: #0369a1;
+  --layer-crops: #65a30d;
+
+  --toast-bg: #141619;
+  --toast-ink: #ffffff;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  --shadow-sm: 0 2px 8px rgba(20, 22, 25, 0.08);
+  --shadow-lg: 0 14px 36px rgba(20, 22, 25, 0.14);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  overflow-x: clip;
+  height: 100%;
+  width: 100%;
+  font-family: var(--font-sans);
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button, input, select {
+  font-family: var(--font-sans);
+  color: inherit;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Full-bleed Map Canvas (zero sidebar) */
+.canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  min-height: 560px;
+  overflow: hidden;
+}
+
+#map {
+  width: 100%;
+  height: 100%;
+  min-height: 560px;
+  z-index: 1;
+}
+
+/* Top Floating Bar: Brand + Spotlight Trigger + Telemetry HUD */
+.hud-top {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  right: 16px;
+  z-index: 900;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  pointer-events: none;
+}
+
+.hud-top > * {
+  pointer-events: auto;
+}
+
+.brand-pill {
+  height: 44px;
+  padding: 0 14px 0 10px;
+  background: var(--surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  background: var(--ink);
+  color: var(--accent-ink);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+/* 21st.dev-style Expanding Spotlight Command Pill */
+.spotlight-anchor {
+  position: relative;
+  flex: 0 1 420px;
+  min-width: 240px;
+}
+
+.spotlight-trigger {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px 0 14px;
+  background: var(--surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.spotlight-trigger:hover {
+  opacity: 0.94;
+}
+
+.spotlight-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.spotlight-text {
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+/* Expanded Spotlight Dropdown */
+.spotlight-panel {
+  position: absolute;
+  top: 52px;
+  left: 0;
+  right: 0;
+  background: var(--surface-solid);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  padding: 12px;
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.spotlight-panel.open {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.spotlight-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.spotlight-input {
+  flex: 1;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+
+.spotlight-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.btn:hover {
+  opacity: 0.86;
+}
+
+.btn:active {
+  transform: scale(0.98);
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.preset-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.preset-chip {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  text-align: left;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.preset-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.preset-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  display: block;
+}
+
+.preset-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  display: block;
+  margin-top: 2px;
+}
+
+/* Top-Right Compact Telemetry Pill */
+.telemetry-pill {
+  height: 44px;
+  padding: 0 14px;
+  background: var(--surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.telemetry-pill:hover {
+  opacity: 0.92;
+}
+
+.tele-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.15;
+}
+
+.tele-label {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.tele-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* 21st.dev-style Floating Bottom Dock */
+.dock-wrap {
+  position: absolute;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: min(560px, calc(100% - 24px));
+  pointer-events: none;
+}
+
+.dock-wrap > * {
+  pointer-events: auto;
+}
+
+/* Expandable Floating Sheets (open smoothly above the dock) */
+.floating-sheet {
+  width: 100%;
+  max-height: 62vh;
+  background: var(--surface);
+  backdrop-filter: blur(20px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(10px) scale(0.98);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.floating-sheet.open {
+  display: flex;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.sheet-header {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.sheet-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sheet-close {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sheet-body {
+  padding: 14px 16px 16px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+/* Floating Dock Bar */
+.dock {
+  background: var(--surface);
+  backdrop-filter: blur(20px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dock-btn {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.dock-btn:hover {
+  background: var(--surface-muted);
+  color: var(--ink);
+}
+
+.dock-btn.active {
+  background: var(--ink);
+  color: var(--accent-ink);
+}
+
+.dock-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 2px;
+}
+
+/* Segmented Base Map Switcher */
+.seg-control {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  background: var(--surface-muted);
+  padding: 4px;
+  border-radius: var(--radius-md);
+  margin-bottom: 14px;
+}
+
+.seg-btn {
+  height: 30px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--surface-solid);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+
+/* 21st.dev Apple-Style Toggle Switch */
+.switch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  cursor: pointer;
+}
+
+.switch-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.switch-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.apple-switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.apple-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.apple-slider {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  background: var(--switch-track);
+  transition: opacity 0.15s ease;
+}
+
+.apple-slider::before {
+  content: "";
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  left: 2px;
+  top: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--switch-thumb);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.18s ease;
+}
+
+.apple-switch input:checked + .apple-slider {
+  background: var(--accent);
+}
+
+.apple-switch input:checked + .apple-slider::before {
+  transform: translateX(14px);
+}
+
+.wms-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  font-size: 12.5px;
+}
+
+.wms-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wms-controls input[type="range"] {
+  width: 84px;
+  accent-color: var(--accent);
+}
+
+/* Insights Sheet: KPIs + Chart + Expandable Accordions */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.kpi-tile {
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.kpi-k {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.kpi-v {
+  font-size: 15px;
+  font-weight: 600;
+  margin-top: 3px;
+}
+
+.kpi-s {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  margin-top: 2px;
+}
+
+.chart-wrap {
+  position: relative;
+  height: 152px;
+  width: 100%;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+}
+
+/* Expandable Accordions (zero clutter until clicked) */
+.accordion-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.acc-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-solid);
+  overflow: hidden;
+}
+
+.acc-summary {
+  list-style: none;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.acc-summary::-webkit-details-marker {
+  display: none;
+}
+
+.acc-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.acc-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.acc-content {
+  padding: 0 12px 12px 30px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+/* MCP JSON Sheet */
+.mcp-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.mcp-select {
+  flex: 1;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.json-box {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 300px;
+  white-space: pre;
+}
+
+/* Toast */
+.toast {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translate(-50%, -8px);
+  z-index: 1200;
+  background: var(--toast-bg);
+  color: var(--toast-ink);
+  padding: 8px 14px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  box-shadow: var(--shadow-lg);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.toast.visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (max-width: 780px) {
+  .brand-pill, .telemetry-pill {
+    display: none;
+  }
+  .spotlight-anchor {
+    flex: 1;
+  }
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .switch-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dock-btn span {
+    display: none;
+  }
+  .dock-btn {
+    padding: 0 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spotlight-trigger, .spotlight-panel, .btn, .preset-chip, .floating-sheet, .dock-btn, .apple-slider::before, .toast {
+    transition: none;
+  }
+}
+</style>
+</head>
+<body>
+<div class="canvas-wrap">
+  <div id="map" role="application" aria-label="Interactive Maharashtra geographical map"></div>
+
+  <!-- Floating Top HUD (zero sidebar) -->
+  <header class="hud-top">
+    <div class="brand-pill">
+      <div class="brand-icon" aria-hidden="true">
+        <i data-lucide="compass" style="width:15px;height:15px;"></i>
+      </div>
+      <span class="brand-name">Maharashtra Geo MCP</span>
+    </div>
+
+    <div class="spotlight-anchor">
+      <button type="button" class="spotlight-trigger" id="spotlight-trigger" aria-expanded="false" aria-controls="spotlight-panel">
+        <span class="spotlight-left">
+          <i data-lucide="search" style="width:15px;height:15px;color:var(--ink-muted);flex-shrink:0;"></i>
+          <span class="spotlight-text" id="active-place-label">Waksai, Pune District</span>
+        </span>
+        <span class="kbd">⌘K</span>
+      </button>
+
+      <div class="spotlight-panel" id="spotlight-panel" role="dialog" aria-label="Search Maharashtra location">
+        <form class="spotlight-form" id="search-form">
+          <input class="spotlight-input" id="search-input" type="text" placeholder="Search town, village, or lat,lon in Maharashtra" aria-label="Location query" />
+          <button type="submit" class="btn btn-primary">Go</button>
+        </form>
+        <div class="preset-row" role="group" aria-label="Maharashtra presets">
+          <button type="button" class="preset-chip active" data-preset="waksai">
+            <span class="preset-title">Waksai</span>
+            <span class="preset-sub">Pune · Western Ghats</span>
+          </button>
+          <button type="button" class="preset-chip" data-preset="chandrapur">
+            <span class="preset-title">Chandrapur</span>
+            <span class="preset-sub">Vidarbha · Minerals</span>
+          </button>
+          <button type="button" class="preset-chip" data-preset="ratnagiri">
+            <span class="preset-title">Ratnagiri</span>
+            <span class="preset-sub">Konkan · Coastal</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <button type="button" class="telemetry-pill tabular" id="telemetry-pill" aria-label="Open area insights">
+      <span class="tele-item">
+        <span class="tele-label">Elevation</span>
+        <span class="tele-val" id="hud-elev">629 m</span>
+      </span>
+      <span class="tele-item">
+        <span class="tele-label">Live AQI</span>
+        <span class="tele-val" id="hud-aqi">75</span>
+      </span>
+      <span class="tele-item">
+        <span class="tele-label">Wind</span>
+        <span class="tele-val" id="hud-wind">9.8 km/h</span>
+      </span>
+    </button>
+  </header>
+
+  <!-- Floating Bottom Dock + Expandable Sheets -->
+  <div class="dock-wrap">
+    <!-- Sheet 1: 10 Layers & Base Map -->
+    <section class="floating-sheet" id="sheet-layers" aria-label="Map layers and overlays">
+      <div class="sheet-header">
+        <span class="sheet-title">Layers &amp; ISRO Bhuvan WMS</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button type="button" class="btn" id="toggle-all-btn" style="height:28px;padding:0 10px;font-size:12px;">Toggle all</button>
+          <button type="button" class="sheet-close" data-close-sheet aria-label="Close layers sheet">
+            <i data-lucide="x" style="width:14px;height:14px;"></i>
+          </button>
+        </div>
+      </div>
+      <div class="sheet-body">
+        <div class="seg-control" role="group" aria-label="Base map style">
+          <button type="button" class="seg-btn active" data-basemap="street">Street</button>
+          <button type="button" class="seg-btn" data-basemap="satellite">Satellite</button>
+          <button type="button" class="seg-btn" data-basemap="topo">Topo</button>
+          <button type="button" class="seg-btn" data-basemap="gray">Minimal</button>
+        </div>
+
+        <div class="wms-bar">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:500;">
+            <span class="apple-switch">
+              <input type="checkbox" id="wms-1516" checked />
+              <span class="apple-slider"></span>
+            </span>
+            <span>ISRO Bhuvan 1:50K LULC</span>
+          </label>
+          <div class="wms-controls tabular">
+            <input type="range" id="wms-opacity" min="0.1" max="0.95" step="0.05" value="0.55" aria-label="WMS opacity" />
+            <span id="wms-opacity-val">55%</span>
+          </div>
+        </div>
+
+        <div class="switch-grid" id="switch-grid"></div>
+      </div>
+    </section>
+
+    <!-- Sheet 2: Area Insights (KPIs + Rainfall Chart + Expandable Accordions) -->
+    <section class="floating-sheet" id="sheet-insights" aria-label="Maharashtra area insights">
+      <div class="sheet-header">
+        <span class="sheet-title" id="insights-title">Waksai, Pune District</span>
+        <button type="button" class="sheet-close" data-close-sheet aria-label="Close insights sheet">
+          <i data-lucide="x" style="width:14px;height:14px;"></i>
+        </button>
+      </div>
+      <div class="sheet-body">
+        <div class="kpi-strip tabular" id="kpi-strip"></div>
+        <div class="chart-wrap">
+          <canvas id="rain-chart"></canvas>
+        </div>
+        <div class="accordion-list" id="accordion-list"></div>
+      </div>
+    </section>
+
+    <!-- Sheet 3: MCP Tool Inspector -->
+    <section class="floating-sheet" id="sheet-mcp" aria-label="MCP tool inspector">
+      <div class="sheet-header">
+        <span class="sheet-title">MCP tool inspector</span>
+        <button type="button" class="sheet-close" data-close-sheet aria-label="Close MCP sheet">
+          <i data-lucide="x" style="width:14px;height:14px;"></i>
+        </button>
+      </div>
+      <div class="sheet-body">
+        <div class="mcp-bar">
+          <select class="mcp-select" id="mcp-tool-select" aria-label="Select MCP tool">
+            <option value="all">get_maharashtra_area_profile</option>
+            <option value="aqi">get_mh_aqi</option>
+            <option value="wind">get_mh_wind</option>
+            <option value="rainfall">get_mh_rainfall</option>
+            <option value="groundwater">get_mh_groundwater</option>
+            <option value="minerals">get_mh_minerals</option>
+            <option value="infra">get_mh_infra</option>
+            <option value="forest">get_mh_forest</option>
+            <option value="soil">get_mh_soil</option>
+            <option value="surface_water">get_mh_surface_water</option>
+            <option value="crops">get_mh_crops</option>
+          </select>
+          <button type="button" class="btn" id="copy-json-btn">
+            <i data-lucide="copy" style="width:14px;height:14px;"></i>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre class="json-box" id="json-viewer"></pre>
+      </div>
+    </section>
+
+    <!-- Floating Bottom Pill Dock -->
+    <nav class="dock" aria-label="Map tools dock">
+      <button type="button" class="dock-btn" data-sheet="layers">
+        <i data-lucide="layers" style="width:16px;height:16px;"></i>
+        <span>Layers</span>
+      </button>
+      <button type="button" class="dock-btn" data-sheet="insights">
+        <i data-lucide="bar-chart-3" style="width:16px;height:16px;"></i>
+        <span>Insights</span>
+      </button>
+      <button type="button" class="dock-btn" data-sheet="mcp">
+        <i data-lucide="terminal" style="width:16px;height:16px;"></i>
+        <span>MCP JSON</span>
+      </button>
+      <div class="dock-sep" aria-hidden="true"></div>
+      <button type="button" class="dock-btn" id="export-geojson-btn">
+        <i data-lucide="download" style="width:16px;height:16px;"></i>
+        <span>GeoJSON</span>
+      </button>
+    </nav>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const LAYER_DEFS = [
+  { id: "aqi", label: "AQI", source: "CPCB / Open-Meteo", color: "#dc2626" },
+  { id: "wind", label: "Wind", source: "Open-Meteo / NASA POWER", color: "#0284c7" },
+  { id: "rainfall", label: "Rainfall", source: "IMD / NASA POWER", color: "#2563eb" },
+  { id: "groundwater", label: "Groundwater", source: "GSDA Maharashtra (NWDP)", color: "#0d9488" },
+  { id: "minerals", label: "Minerals", source: "MH Mining Dept / GSI", color: "#b45309" },
+  { id: "infra", label: "Infra (public)", source: "OSM / Bhuvan Built-up", color: "#4f46e5" },
+  { id: "forest", label: "Forest", source: "ISRO Bhuvan / OSM", color: "#15803d" },
+  { id: "soil", label: "Soil type", source: "SoilGrids / Open-Meteo", color: "#854d0e" },
+  { id: "surface_water", label: "Surface water", source: "OSM / India-WRIS", color: "#0369a1" },
+  { id: "crops", label: "Crops", source: "Agmarknet / Bhuvan", color: "#65a30d" }
+];
+
+const MH_MINERAL_BELTS = {
+  "pune": {
+    belt: "Western Ghats Deccan Trap Basalt",
+    minerals: ["Basalt construction aggregate (no major metallic ore belt)"],
+    notes: "Primary geology is Deccan Trap basalt with minor high-plateau laterite cappings."
+  },
+  "chandrapur": {
+    belt: "Eastern Vidarbha Gondwana & Vindhyan Belt",
+    minerals: ["Coal (Ballarpur, Warora, Ghugus, Majri)", "Limestone (Rajura, Gadchandur)", "Iron Ore (Lohara — 2.18 MT)", "Dolomite"],
+    notes: "Core Maharashtra power, cement, and steel raw-material belt."
+  },
+  "ratnagiri": {
+    belt: "Konkan Lateritic Coastal Belt",
+    minerals: ["Bauxite (Dapoli, Mandangad, Vijaydurg plateau cappings)", "Silica Sand (foundry & glass grade)"],
+    notes: "High-rainfall Konkan laterite cappings rich in bauxite."
+  }
+};
+
+const PRESETS = {
+  waksai: {
+    name: "Waksai, Pune District",
+    district: "Pune",
+    lat: 18.76363,
+    lon: 73.45275,
+    elevation_m: 629.0,
+    slope_deg: 10.8,
+    aqi: { eaqi: 75, pm2_5: 19.6, pm10: 23.6, no2: 0.9, o3: 149.0, status: "Moderate" },
+    wind: { speed_10m_kmh: 9.8, gusts_10m_kmh: 25.2, direction_deg: 306, speed_80m_kmh: 4.9, nasa_ann_ms: 2.69 },
+    rainfall: { annual_mm: 1693.5, monsoon_mm: 1542.6, monsoon_pct: 91.1, monthly_mm: [0.9,1.4,5.0,3.6,18.9,343.5,516.5,403.6,279.0,96.1,21.0,4.0], mean_temp_c: 24.22 },
+    groundwater: { agency: "GSDA Maharashtra (NWDP Telemetry)", aquifer: "Deccan Basalt fractured shallow aquifer" },
+    minerals: MH_MINERAL_BELTS.pune,
+    infra: { summary: "Mumbai–Pune Expressway corridor, NH-48, Malavli & Lonavala rail stations (no ownership records)", bhuvan_class: "Builtup / Urban" },
+    forest: { summary: "Sahyadri Western Ghats hill forests, Karla & Bhaje wooded escarpments", bhuvan_layer: "lulc:MH_LULC50K_1516" },
+    soil: { texture: "Clay / Black-brown Sahyadri loam", clay_pct: 41.4, sand_pct: 31.5, silt_pct: 27.1, ph: 6.3, moisture: 0.136, temp_0cm: 13.5 },
+    surface_water: { summary: "Indrayani River basin, Pavana Dam catchment, Valvan reservoir" },
+    crops: { dominant: ["Paddy (Rice)", "Sugarcane", "Vegetables & Floriculture"], season: "Kharif-dominant (91.1% Jun–Sep monsoon share)" },
+    markers: [
+      { layer: "infra", name: "Mumbai–Pune Expressway corridor", lat: 18.7582, lon: 73.4491 },
+      { layer: "infra", name: "Malavli Railway Station", lat: 18.7524, lon: 73.4819 },
+      { layer: "surface_water", name: "Indrayani River headwaters", lat: 18.7495, lon: 73.4628 },
+      { layer: "surface_water", name: "Valvan Dam reservoir", lat: 18.7591, lon: 73.4184 },
+      { layer: "forest", name: "Karla–Bhaje hill forest zone", lat: 18.7812, lon: 73.4702 },
+      { layer: "groundwater", name: "Mawal GSDA monitoring zone", lat: 18.7689, lon: 73.4410 },
+      { layer: "crops", name: "Mawal paddy & valley cropland", lat: 18.7460, lon: 73.4475 }
+    ]
+  },
+  chandrapur: {
+    name: "Chandrapur, Vidarbha",
+    district: "Chandrapur",
+    lat: 20.09676,
+    lon: 79.50455,
+    elevation_m: 237.0,
+    slope_deg: 2.3,
+    aqi: { eaqi: 91, pm2_5: 63.3, pm10: 67.8, no2: 3.3, o3: 171.0, status: "Poor" },
+    wind: { speed_10m_kmh: 5.1, gusts_10m_kmh: 19.4, direction_deg: 238, speed_80m_kmh: 16.0, nasa_ann_ms: 2.09 },
+    rainfall: { annual_mm: 1199.0, monsoon_mm: 1048.3, monsoon_pct: 87.4, monthly_mm: [14.3,8.5,20.2,14.1,21.7,198.6,358.1,294.2,197.4,58.6,10.2,3.1], mean_temp_c: 27.35 },
+    groundwater: { agency: "GSDA Maharashtra (NWDP Telemetry)", aquifer: "Gondwana sandstone & limestone aquifer" },
+    minerals: MH_MINERAL_BELTS.chandrapur,
+    infra: { summary: "Wardha–Ballarshah rail line, NH-930, thermal power & cement logistics corridor", bhuvan_class: "Mixed cropland & industrial fringe" },
+    forest: { summary: "Tadoba–Andhari Tiger Reserve buffer & dry deciduous teak forests", bhuvan_layer: "lulc:MH_LULC50K_1516" },
+    soil: { texture: "Deep black cotton (Vertisol) & Gondwana alluvial", clay_pct: null, sand_pct: null, silt_pct: null, ph: null, moisture: 0.216, temp_0cm: 19.2 },
+    surface_water: { summary: "Wardha & Wainganga river sub-basins, Irai Dam reservoir" },
+    crops: { dominant: ["Cotton", "Soybean", "Paddy (Rice)", "Tur / Pulses"], season: "Kharif cotton/soybean + Rabi pulses" },
+    markers: [
+      { layer: "minerals", name: "Ballarpur–Chandrapur Coal Belt", lat: 20.0680, lon: 79.4620 },
+      { layer: "minerals", name: "Lohara Iron Ore & Limestone zone", lat: 20.1190, lon: 79.5340 },
+      { layer: "forest", name: "Tadoba buffer forest zone", lat: 20.1410, lon: 79.4810 },
+      { layer: "surface_water", name: "Irai / Wardha drainage channel", lat: 20.0820, lon: 79.5210 },
+      { layer: "infra", name: "NH-930 & rail freight corridor", lat: 20.0910, lon: 79.4890 },
+      { layer: "groundwater", name: "Chandrapur GSDA telemetry zone", lat: 20.1050, lon: 79.5120 },
+      { layer: "crops", name: "Vidarbha cotton & soybean belt", lat: 20.0760, lon: 79.5380 }
+    ]
+  },
+  ratnagiri: {
+    name: "Ratnagiri, Konkan",
+    district: "Ratnagiri",
+    lat: 17.28261,
+    lon: 73.45698,
+    elevation_m: 182.0,
+    slope_deg: 3.6,
+    aqi: { eaqi: 127, pm2_5: 38.9, pm10: 40.2, no2: 1.5, o3: 207.0, status: "Very poor" },
+    wind: { speed_10m_kmh: 1.8, gusts_10m_kmh: 14.4, direction_deg: 354, speed_80m_kmh: 9.2, nasa_ann_ms: 2.68 },
+    rainfall: { annual_mm: 2046.9, monsoon_mm: 1857.4, monsoon_pct: 90.7, monthly_mm: [0.3,1.1,3.4,4.2,48.4,456.9,625.3,484.8,290.4,111.9,18.0,2.2], mean_temp_c: 24.8 },
+    groundwater: { agency: "GSDA Maharashtra (NWDP Telemetry)", aquifer: "Lateritic plateau & coastal weathered basalt" },
+    minerals: MH_MINERAL_BELTS.ratnagiri,
+    infra: { summary: "NH-66 Mumbai–Goa Highway, Konkan Railway corridor, coastal port & jetty links", bhuvan_class: "Lateritic plateau & coastal plantation" },
+    forest: { summary: "Konkan moist deciduous & coastal plateau scrub-forest", bhuvan_layer: "lulc:MH_LULC50K_1516" },
+    soil: { texture: "Reddish-brown Konkan lateritic soil", clay_pct: null, sand_pct: null, silt_pct: null, ph: null, moisture: 0.252, temp_0cm: 18.8 },
+    surface_water: { summary: "Shastri & Kajali coastal river basins, monsoon seasonal streams" },
+    crops: { dominant: ["Alphonso Mango Orchards", "Cashew", "Coconut", "Kharif Paddy"], season: "Heavy coastal monsoon horticulture & paddy" },
+    markers: [
+      { layer: "minerals", name: "Konkan Lateritic Bauxite capping", lat: 17.3010, lon: 73.4420 },
+      { layer: "infra", name: "NH-66 & Konkan Railway alignment", lat: 17.2740, lon: 73.4710 },
+      { layer: "forest", name: "Western Konkan wooded slope", lat: 17.2950, lon: 73.4820 },
+      { layer: "surface_water", name: "Coastal river & monsoon catchment", lat: 17.2660, lon: 73.4450 },
+      { layer: "groundwater", name: "Ratnagiri GSDA laterite zone", lat: 17.2890, lon: 73.4610 },
+      { layer: "crops", name: "Mango & cashew orchard belt", lat: 17.2710, lon: 73.4340 }
+    ]
+  }
+};
+
+const state = {
+  data: PRESETS.waksai,
+  enabledLayers: Object.fromEntries(LAYER_DEFS.map(l => [l.id, true])),
+  openSheet: null,
+  spotlightOpen: false,
+  selectedMcpTool: "all"
+};
+
+let rainChart = null;
+const layerGroups = {};
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("visible");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("visible"), 2600);
+}
+
+// Map setup (Keyless Esri ArcGIS tiles + live ISRO Bhuvan WMS)
+const map = L.map("map", { zoomControl: false }).setView([state.data.lat, state.data.lon], 12);
+L.control.zoom({ position: "bottomright" }).addTo(map);
+
+const baseMaps = {
+  street: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", { attribution: "Esri", maxZoom: 19 }),
+  satellite: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { attribution: "Esri", maxZoom: 19 }),
+  topo: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}", { attribution: "Esri", maxZoom: 19 }),
+  gray: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", { attribution: "Esri", maxZoom: 16 })
+};
+let activeBase = baseMaps.street.addTo(map);
+
+const wms1516 = L.tileLayer.wms("https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms", {
+  layers: "lulc:MH_LULC50K_1516",
+  format: "image/png",
+  transparent: true,
+  opacity: 0.55,
+  attribution: "ISRO Bhuvan NRSC"
+}).addTo(map);
+
+const centerGroup = L.layerGroup().addTo(map);
+LAYER_DEFS.forEach(def => {
+  layerGroups[def.id] = L.layerGroup().addTo(map);
+});
+
+// Sheet & Spotlight controls
+function setOpenSheet(name) {
+  state.openSheet = state.openSheet === name ? null : name;
+  document.querySelectorAll(".floating-sheet").forEach(el => el.classList.remove("open"));
+  document.querySelectorAll(".dock-btn[data-sheet]").forEach(btn => btn.classList.remove("active"));
+
+  if (state.openSheet) {
+    document.getElementById("sheet-" + state.openSheet).classList.add("open");
+    const activeBtn = document.querySelector(`.dock-btn[data-sheet="${state.openSheet}"]`);
+    if (activeBtn) activeBtn.classList.add("active");
+    if (state.openSheet === "insights") {
+      setTimeout(() => renderRainfallChart(), 30);
+    }
+  }
+}
+
+function setSpotlight(open) {
+  state.spotlightOpen = open;
+  const panel = document.getElementById("spotlight-panel");
+  const trigger = document.getElementById("spotlight-trigger");
+  panel.classList.toggle("open", open);
+  trigger.setAttribute("aria-expanded", String(open));
+  if (open) {
+    setTimeout(() => document.getElementById("search-input").focus(), 40);
+  }
+}
+
+// Renderers
+function renderSwitchGrid() {
+  const grid = document.getElementById("switch-grid");
+  grid.innerHTML = LAYER_DEFS.map(def => `
+    <label class="switch-row">
+      <span class="switch-left">
+        <span class="swatch" style="background:${def.color};"></span>
+        <span class="switch-name">${def.label}</span>
+      </span>
+      <span class="apple-switch">
+        <input type="checkbox" data-layer-id="${def.id}" ${state.enabledLayers[def.id] ? "checked" : ""} />
+        <span class="apple-slider"></span>
+      </span>
+    </label>
+  `).join("");
+
+  grid.querySelectorAll("input[data-layer-id]").forEach(cb => {
+    cb.addEventListener("change", () => {
+      const id = cb.dataset.layerId;
+      state.enabledLayers[id] = cb.checked;
+      cb.checked ? layerGroups[id].addTo(map) : map.removeLayer(layerGroups[id]);
+      renderAccordions();
+    });
+  });
+}
+
+function renderMapMarkings() {
+  const d = state.data;
+  centerGroup.clearLayers();
+  LAYER_DEFS.forEach(def => layerGroups[def.id].clearLayers());
+
+  const centerIcon = L.divIcon({
+    className: "mh-center-pin",
+    html: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" fill="#1d4ed8" stroke="#ffffff" stroke-width="3"/><circle cx="12" cy="12" r="3" fill="#ffffff"/></svg>',
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+    popupAnchor: [0, -12]
+  });
+  L.marker([d.lat, d.lon], { icon: centerIcon }).addTo(centerGroup).bindPopup(
+    `<strong>${d.name}</strong><br/>Elevation: ${d.elevation_m} m, Slope: ${d.slope_deg}&deg;<br/>Annual rain: ${d.rainfall.annual_mm} mm`
+  );
+
+  // AQI ring
+  L.circle([d.lat, d.lon], {
+    radius: 2500, color: "#dc2626", weight: 1.5, dashArray: "6 6", fillColor: "#dc2626", fillOpacity: 0.05
+  }).addTo(layerGroups.aqi).bindPopup(`<strong>AQI (${d.aqi.status})</strong><br/>EAQI ${d.aqi.eaqi}, PM2.5 ${d.aqi.pm2_5} &mu;g/m&sup3;`);
+
+  // Wind vector
+  const rad = (d.wind.direction_deg || 0) * Math.PI / 180;
+  const wLat = d.lat + Math.cos(rad) * 0.022;
+  const wLon = d.lon + Math.sin(rad) * 0.022;
+  L.polyline([[d.lat, d.lon], [wLat, wLon]], { color: "#0284c7", weight: 3, opacity: 0.85 }).addTo(layerGroups.wind)
+    .bindPopup(`<strong>Wind (${d.wind.direction_deg}&deg;)</strong><br/>10m: ${d.wind.speed_10m_kmh} km/h, 80m: ${d.wind.speed_80m_kmh} km/h`);
+  L.circleMarker([wLat, wLon], { radius: 5, color: "#0284c7", fillColor: "#38bdf8", fillOpacity: 0.95, weight: 2 }).addTo(layerGroups.wind);
+
+  // Rainfall ring
+  L.circle([d.lat, d.lon], {
+    radius: 4200, color: "#2563eb", weight: 1.2, fillColor: "#2563eb", fillOpacity: 0.03
+  }).addTo(layerGroups.rainfall).bindPopup(`<strong>Rainfall</strong><br/>${d.rainfall.annual_mm} mm/yr (${d.rainfall.monsoon_pct}% monsoon)`);
+
+  // Soil sample
+  L.circleMarker([d.lat - 0.008, d.lon - 0.008], {
+    radius: 7, color: "#854d0e", fillColor: "#eab308", fillOpacity: 0.85, weight: 2
+  }).addTo(layerGroups.soil).bindPopup(`<strong>Soil</strong><br/>${d.soil.texture}<br/>Moisture ${d.soil.moisture} m&sup3;/m&sup3;`);
+
+  const colorById = Object.fromEntries(LAYER_DEFS.map(l => [l.id, l.color]));
+  (d.markers || []).forEach(m => {
+    const grp = layerGroups[m.layer];
+    if (!grp) return;
+    const c = colorById[m.layer] || "#1d4ed8";
+    L.circleMarker([m.lat, m.lon], {
+      radius: 7, color: c, fillColor: c, fillOpacity: 0.8, weight: 2
+    }).addTo(grp).bindPopup(`<strong>${m.name}</strong><br/>${m.layer.replace("_", " ")}`);
+  });
+
+  LAYER_DEFS.forEach(def => {
+    state.enabledLayers[def.id] ? layerGroups[def.id].addTo(map) : map.removeLayer(layerGroups[def.id]);
+  });
+}
+
+function getLayerDetail(id, d) {
+  switch (id) {
+    case "aqi": return `EAQI ${d.aqi.eaqi} (${d.aqi.status}), PM2.5 ${d.aqi.pm2_5} µg/m³, PM10 ${d.aqi.pm10} µg/m³, O₃ ${d.aqi.o3} µg/m³.`;
+    case "wind": return `10m wind ${d.wind.speed_10m_kmh} km/h (gusts ${d.wind.gusts_10m_kmh} km/h, dir ${d.wind.direction_deg}°), 80m ${d.wind.speed_80m_kmh} km/h, 30-yr mean ${d.wind.nasa_ann_ms} m/s.`;
+    case "rainfall": return `${d.rainfall.annual_mm} mm/yr total with ${d.rainfall.monsoon_mm} mm (${d.rainfall.monsoon_pct}%) in Jun–Sep monsoon; mean temp ${d.rainfall.mean_temp_c}°C.`;
+    case "groundwater": return `${d.groundwater.aquifer}. Telemetry via ${d.groundwater.agency}.`;
+    case "minerals": return `${d.minerals.belt}: ${d.minerals.minerals.join(", ")}.`;
+    case "infra": return `${d.infra.summary}. Bhuvan class: ${d.infra.bhuvan_class}.`;
+    case "forest": return `${d.forest.summary} (ISRO Bhuvan ${d.forest.bhuvan_layer}).`;
+    case "soil": return `${d.soil.texture}${d.soil.clay_pct ? ` (Clay ${d.soil.clay_pct}%, Sand ${d.soil.sand_pct}%, Silt ${d.soil.silt_pct}%, pH ${d.soil.ph})` : ""}. Live moisture ${d.soil.moisture} m³/m³ at ${d.soil.temp_0cm}°C.`;
+    case "surface_water": return d.surface_water.summary;
+    case "crops": return `${d.crops.dominant.join(", ")}. ${d.crops.season}.`;
+    default: return "";
+  }
+}
+
+function renderAccordions() {
+  const d = state.data;
+  const list = document.getElementById("accordion-list");
+  const active = LAYER_DEFS.filter(def => state.enabledLayers[def.id]);
+  if (!active.length) {
+    list.innerHTML = `<div style="font-size:12.5px;color:var(--ink-muted);padding:8px 0;">Enable layers in the Layers dock to inspect details.</div>`;
+    return;
+  }
+  list.innerHTML = active.map((def, idx) => `
+    <details class="acc-item" ${idx === 0 ? "open" : ""}>
+      <summary class="acc-summary">
+        <span class="acc-left">
+          <span class="swatch" style="background:${def.color};"></span>
+          <span>${def.label}</span>
+        </span>
+        <span class="acc-right">
+          <span>${def.source}</span>
+        </span>
+      </summary>
+      <div class="acc-content">${getLayerDetail(def.id, d)}</div>
+    </details>
+  `).join("");
+}
+
+function renderRainfallChart() {
+  const canvas = document.getElementById("rain-chart");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (rainChart) rainChart.destroy();
+  const monthly = state.data.rainfall.monthly_mm;
+  rainChart = new Chart(ctx, {
+    type: "bar",
+    data: {
+      labels: ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],
+      datasets: [{
+        label: "Rainfall (mm)",
+        data: monthly,
+        backgroundColor: monthly.map((_, i) => (i >= 5 && i <= 8) ? "#1d4ed8" : "#cbd5e1"),
+        borderRadius: 4
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { grid: { display: false }, ticks: { font: { size: 10 } } },
+        y: { beginAtZero: true, grid: { color: "rgba(20,22,25,0.06)" }, ticks: { font: { size: 10 } } }
+      }
+    }
+  });
+}
+
+function renderAllText() {
+  const d = state.data;
+  document.getElementById("active-place-label").textContent = d.name;
+  document.getElementById("insights-title").textContent = d.name;
+  document.getElementById("hud-elev").textContent = `${d.elevation_m} m`;
+  document.getElementById("hud-aqi").textContent = `${d.aqi.eaqi} ${d.aqi.status}`;
+  document.getElementById("hud-wind").textContent = `${d.wind.speed_10m_kmh} km/h`;
+
+  const kpis = [
+    ["Elevation", `${d.elevation_m} m`, `Slope ${d.slope_deg}°`],
+    ["Live AQI", `${d.aqi.eaqi}`, `PM2.5 ${d.aqi.pm2_5} µg/m³`],
+    ["Wind", `${d.wind.speed_10m_kmh} km/h`, `80m: ${d.wind.speed_80m_kmh}`],
+    ["Rainfall", `${d.rainfall.annual_mm} mm`, `${d.rainfall.monsoon_pct}% monsoon`]
+  ];
+  document.getElementById("kpi-strip").innerHTML = kpis.map(([k, v, s]) => `
+    <div class="kpi-tile">
+      <div class="kpi-k">${k}</div>
+      <div class="kpi-v">${v}</div>
+      <div class="kpi-s">${s}</div>
+    </div>
+  `).join("");
+
+  renderAccordions();
+  renderMcpJson();
+  if (state.openSheet === "insights") {
+    renderRainfallChart();
+  }
+}
+
+function renderMcpJson() {
+  const d = state.data;
+  const t = state.selectedMcpTool;
+  const payload = t === "all"
+    ? {
+        tool: "get_maharashtra_area_profile",
+        location: { name: d.name, district: d.district, lat: d.lat, lon: d.lon, elevation_m: d.elevation_m },
+        layers: { aqi: d.aqi, wind: d.wind, rainfall: d.rainfall, groundwater: d.groundwater, minerals: d.minerals, infra: d.infra, forest: d.forest, soil: d.soil, surface_water: d.surface_water, crops: d.crops }
+      }
+    : { tool: `get_mh_${t}`, coordinates: [d.lat, d.lon], district: d.district, result: d[t] };
+  document.getElementById("json-viewer").textContent = JSON.stringify(payload, null, 2);
+}
+
+function loadLocation(dataObj, flyTo = true) {
+  state.data = dataObj;
+  renderMapMarkings();
+  renderAllText();
+  if (flyTo) map.setView([dataObj.lat, dataObj.lon], 12);
+}
+
+// Live Browser Fetch on Click or Search
+async function fetchLivePoint(lat, lon, labelName, districtGuess = "Maharashtra") {
+  showToast(`Fetching live APIs for ${labelName}...`);
+  try {
+    const [elevR, aqiR, wxR, nasaR] = await Promise.all([
+      fetch(`https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(5)}&longitude=${lon.toFixed(5)}`).then(r => r.json()),
+      fetch(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat.toFixed(5)}&longitude=${lon.toFixed(5)}&current=european_aqi,pm2_5,pm10,nitrogen_dioxide,ozone`).then(r => r.json()),
+      fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(5)}&longitude=${lon.toFixed(5)}&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=wind_speed_80m,soil_temperature_0cm,soil_moisture_0_to_1cm&forecast_days=1`).then(r => r.json()),
+      fetch(`https://power.larc.nasa.gov/api/temporal/climatology/point?parameters=T2M,PRECTOTCORR,WS2M&community=AG&longitude=${lon.toFixed(4)}&latitude=${lat.toFixed(4)}&format=JSON`).then(r => r.json())
+    ]);
+
+    const elev = Math.round((elevR.elevation && elevR.elevation[0]) || 0);
+    const aqiCur = aqiR.current || {};
+    const eaqi = aqiCur.european_aqi ?? 0;
+    const aqiStatus = eaqi <= 40 ? "Good" : eaqi <= 80 ? "Moderate" : eaqi <= 100 ? "Poor" : "Very poor";
+
+    const wxCur = wxR.current || {};
+    const wxHr = wxR.hourly || {};
+    const nasaP = (nasaR.properties && nasaR.properties.parameter) || {};
+    const mDays = [["JAN",31],["FEB",28.25],["MAR",31],["APR",30],["MAY",31],["JUN",30],["JUL",31],["AUG",31],["SEP",30],["OCT",31],["NOV",30],["DEC",31]];
+    const pr = nasaP.PRECTOTCORR || {};
+    const monthly = mDays.map(([m, days]) => Math.round(((pr[m] || 0) * days) * 10) / 10);
+    const annRain = Math.round(monthly.reduce((a, b) => a + b, 0) * 10) / 10;
+    const monRain = Math.round(monthly.slice(5, 9).reduce((a, b) => a + b, 0) * 10) / 10;
+    const monPct = annRain > 0 ? Math.round((monRain / annRain) * 1000) / 10 : 0;
+
+    const distKey = districtGuess.toLowerCase();
+    const minEntry = Object.entries(MH_MINERAL_BELTS).find(([k]) => distKey.includes(k));
+    const minerals = minEntry ? minEntry[1] : {
+      belt: "Maharashtra Regional Belt",
+      minerals: ["Local basalt / aggregate; check GSI Bhukosh for quadrangle minerals"],
+      notes: "District-level mineral mapping via Maharashtra Mining Dept."
+    };
+
+    document.querySelectorAll(".preset-chip").forEach(c => c.classList.remove("active"));
+    loadLocation({
+      name: labelName,
+      district: districtGuess,
+      lat: Math.round(lat * 100000) / 100000,
+      lon: Math.round(lon * 100000) / 100000,
+      elevation_m: elev,
+      slope_deg: 0,
+      aqi: { eaqi, pm2_5: aqiCur.pm2_5 ?? 0, pm10: aqiCur.pm10 ?? 0, no2: aqiCur.nitrogen_dioxide ?? 0, o3: aqiCur.ozone ?? 0, status: aqiStatus },
+      wind: { speed_10m_kmh: wxCur.wind_speed_10m ?? 0, gusts_10m_kmh: wxCur.wind_gusts_10m ?? 0, direction_deg: wxCur.wind_direction_10m ?? 0, speed_80m_kmh: (wxHr.wind_speed_80m && wxHr.wind_speed_80m[0]) ?? 0, nasa_ann_ms: (nasaP.WS2M && nasaP.WS2M.ANN) ?? 0 },
+      rainfall: { annual_mm: annRain, monsoon_mm: monRain, monsoon_pct: monPct, monthly_mm: monthly, mean_temp_c: (nasaP.T2M && nasaP.T2M.ANN) ?? 0 },
+      groundwater: { agency: "GSDA Maharashtra (NWDP Telemetry)", aquifer: "Regional Maharashtra aquifer" },
+      minerals,
+      infra: { summary: "Public highways, rail lines, and civic facilities (no private ownership)", bhuvan_class: "Inspect ISRO Bhuvan WMS" },
+      forest: { summary: "Inspect ISRO Bhuvan 1:50K LULC WMS overlay", bhuvan_layer: "lulc:MH_LULC50K_1516" },
+      soil: { texture: "Regional Maharashtra surface soil", clay_pct: null, sand_pct: null, silt_pct: null, ph: null, moisture: (wxHr.soil_moisture_0_to_1cm && wxHr.soil_moisture_0_to_1cm[0]) ?? 0, temp_0cm: (wxHr.soil_temperature_0cm && wxHr.soil_temperature_0cm[0]) ?? 0 },
+      surface_water: { summary: "Check ISRO Bhuvan waterbody overlay and India-WRIS" },
+      crops: { dominant: ["Kharif & Rabi district crops"], season: `${monPct}% monsoon share` },
+      markers: [
+        { layer: "groundwater", name: "GSDA telemetry reference", lat: lat + 0.008, lon: lon + 0.008 },
+        { layer: "minerals", name: minerals.belt, lat: lat - 0.008, lon: lon + 0.01 }
+      ]
+    }, true);
+    showToast(`Live data updated for ${labelName}`);
+  } catch (err) {
+    showToast("Live API unavailable — keeping verified dataset");
+  }
+}
+
+// Event Listeners
+document.getElementById("spotlight-trigger").addEventListener("click", () => setSpotlight(!state.spotlightOpen));
+document.getElementById("telemetry-pill").addEventListener("click", () => setOpenSheet("insights"));
+
+document.querySelectorAll(".dock-btn[data-sheet]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    setSpotlight(false);
+    setOpenSheet(btn.dataset.sheet);
+  });
+});
+
+document.querySelectorAll("[data-close-sheet]").forEach(btn => {
+  btn.addEventListener("click", () => setOpenSheet(null));
+});
+
+document.querySelectorAll(".preset-chip").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const key = btn.dataset.preset;
+    document.querySelectorAll(".preset-chip").forEach(c => c.classList.remove("active"));
+    btn.classList.add("active");
+    loadLocation(PRESETS[key], true);
+    setSpotlight(false);
+    showToast(`Loaded ${PRESETS[key].name}`);
+  });
+});
+
+document.querySelectorAll(".seg-btn[data-basemap]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".seg-btn[data-basemap]").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    map.removeLayer(activeBase);
+    activeBase = baseMaps[btn.dataset.basemap].addTo(map);
+  });
+});
+
+document.getElementById("wms-1516").addEventListener("change", e => {
+  e.target.checked ? wms1516.addTo(map) : map.removeLayer(wms1516);
+});
+
+document.getElementById("wms-opacity").addEventListener("input", e => {
+  const v = parseFloat(e.target.value);
+  document.getElementById("wms-opacity-val").textContent = Math.round(v * 100) + "%";
+  wms1516.setOpacity(v);
+});
+
+document.getElementById("toggle-all-btn").addEventListener("click", () => {
+  const anyOff = LAYER_DEFS.some(def => !state.enabledLayers[def.id]);
+  LAYER_DEFS.forEach(def => {
+    state.enabledLayers[def.id] = anyOff;
+    anyOff ? layerGroups[def.id].addTo(map) : map.removeLayer(layerGroups[def.id]);
+  });
+  renderSwitchGrid();
+  renderAccordions();
+});
+
+document.getElementById("mcp-tool-select").addEventListener("change", e => {
+  state.selectedMcpTool = e.target.value;
+  renderMcpJson();
+});
+
+document.getElementById("copy-json-btn").addEventListener("click", () => {
+  const text = document.getElementById("json-viewer").textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast("MCP JSON copied")).catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+});
+
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  document.body.removeChild(ta);
+  showToast("MCP JSON copied");
+}
+
+document.getElementById("export-geojson-btn").addEventListener("click", () => {
+  const d = state.data;
+  const features = [
+    { type: "Feature", properties: { name: d.name, district: d.district, elevation_m: d.elevation_m, aqi: d.aqi.eaqi }, geometry: { type: "Point", coordinates: [d.lon, d.lat] } },
+    ...(d.markers || []).filter(m => state.enabledLayers[m.layer]).map(m => ({ type: "Feature", properties: { name: m.name, layer: m.layer }, geometry: { type: "Point", coordinates: [m.lon, m.lat] } }))
+  ];
+  const blob = new Blob([JSON.stringify({ type: "FeatureCollection", features }, null, 2)], { type: "application/geo+json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${d.district.toLowerCase().replace(/\s+/g, "_")}_geo_mcp.geojson`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast("Exported GeoJSON");
+});
+
+document.getElementById("search-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const q = document.getElementById("search-input").value.trim();
+  if (!q) return;
+  setSpotlight(false);
+
+  const parts = q.split(",").map(s => s.trim());
+  if (parts.length === 2 && !isNaN(Number(parts[0])) && !isNaN(Number(parts[1]))) {
+    await fetchLivePoint(Number(parts[0]), Number(parts[1]), `Custom (${parts[0]}, ${parts[1]})`, "Maharashtra");
+    return;
+  }
+
+  try {
+    showToast(`Searching "${q}" in Maharashtra...`);
+    const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(q + ", Maharashtra, India")}&addressdetails=1&limit=1`);
+    const items = await r.json();
+    if (!items.length) { showToast(`No match for "${q}"`); return; }
+    const item = items[0];
+    const addr = item.address || {};
+    const dist = addr.state_district || addr.district || q;
+    const label = addr.village || addr.town || addr.city || q;
+    await fetchLivePoint(parseFloat(item.lat), parseFloat(item.lon), `${label}, ${dist}`, dist);
+  } catch (err) {
+    showToast("Geocoder unavailable — click directly on the map");
+  }
+});
+
+map.on("click", e => {
+  setSpotlight(false);
+  fetchLivePoint(e.latlng.lat, e.latlng.lng, `Pinned (${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)})`, "Maharashtra");
+});
+
+document.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    setOpenSheet(null);
+    setSpotlight(!state.spotlightOpen);
+  } else if (e.key === "Escape") {
+    setSpotlight(false);
+    setOpenSheet(null);
+  }
+});
+
+// Init
+renderSwitchGrid();
+loadLocation(PRESETS.waksai, false);
+if (window.lucide) window.lucide.createIcons();
+</script>
+</body>
+</html>

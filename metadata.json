@@ -1,0 +1,6 @@
+{
+  "name": "Maharashtra Geo-Intelligence MCP",
+  "description": "Source-cited Maharashtra geospatial MCP server and interactive 10-layer cartographic inspector covering AQI, wind, rainfall, groundwater, minerals, infrastructure, forest, soil, surface water, and crops.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
