@@ -4,7 +4,8 @@
     "experimentalDecorators": true,
     "useDefineForClassFields": false,
     "module": "ESNext",
-    "types": ["vite/client", "google.maps"],
+    "strict": true,
+    "types": ["vite/client", "google.maps", "node"],
     "lib": [
       "ES2022",
       "DOM",

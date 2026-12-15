@@ -107,7 +107,7 @@ export const GOV_DATASET_CATALOG: GovDatasetEntry[] = [
     key_required: false,
     reliability: 'low',
     license_and_terms: 'National Data Sharing and Accessibility Policy (NDSAP)',
-    notes: 'Often requires Indian IP or portal session; gracefully degrades to regional aquifer metadata with no_data warning.',
+    notes: 'No live telemetry HTTP client is implemented; returns cited GSDA/CGWB regional aquifer metadata without fabricating water-table depth.',
   },
   {
     id: 'soilgrids_isric',

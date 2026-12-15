@@ -1,5 +1,12 @@
 import { ChevronDown, Crosshair, ExternalLink, MapPin, RefreshCw, X } from 'lucide-react';
-import type { AreaProfile, FeaturePin, LayerId, LayerResult } from '../types/geo';
+import { useEffect, useState } from 'react';
+import type {
+  AreaProfile,
+  FeaturePin,
+  LayerId,
+  LayerResult,
+  WmsOverlayCapability,
+} from '../types/geo';
 import { LAYER_OVERLAY_SPECS } from '../mcp/layerApis';
 import { LAYER_META } from '../mcp/presets';
 import { RainfallChart } from './RainfallChart';
@@ -8,6 +15,7 @@ interface InsightsSheetProps {
   profile: AreaProfile;
   enabledLayers: Record<LayerId, boolean>;
   focusedLayer: LayerId | null;
+  wmsCapabilities?: Record<string, WmsOverlayCapability>;
   isLoading: boolean;
   loadingLayerId: LayerId | null;
   onRefreshLive: () => void;
@@ -58,10 +66,12 @@ function MetricBar({
 function LayerStructuredBody({
   id,
   profile,
+  wmsCapabilities,
   onFocusFeature,
 }: {
   id: LayerId;
   profile: AreaProfile;
+  wmsCapabilities?: Record<string, WmsOverlayCapability>;
   onFocusFeature: (feature: FeaturePin) => void;
 }) {
   switch (id) {
@@ -87,6 +97,11 @@ function LayerStructuredBody({
     case 'wind': {
       const v = profile.layers.wind.value;
       if (!v) return <p>{profile.layers.wind.summary}</p>;
+      const climKmh =
+        v.climatology_ann_kmh ??
+        (v.climatology_ann_ms !== null
+          ? Math.round(v.climatology_ann_ms * 3.6 * 10) / 10
+          : null);
       return (
         <div className="tabular grid grid-cols-2 gap-2 sm:grid-cols-4">
           <div className="rounded-[8px] bg-[#f2f2ee] px-2.5 py-1.5">
@@ -110,7 +125,7 @@ function LayerStructuredBody({
           <div className="rounded-[8px] bg-[#f2f2ee] px-2.5 py-1.5">
             <div className="text-[10.5px] text-[#6c7380]">30-yr Mean</div>
             <div className="text-[12.5px] font-semibold text-[#141619]">
-              {v.climatology_ann_ms ?? 'N/A'} m/s · {v.direction_deg ?? '—'}°
+              {climKmh !== null ? `${climKmh} km/h` : 'N/A'} · {v.direction_deg ?? '—'}°
             </div>
           </div>
         </div>
@@ -122,7 +137,7 @@ function LayerStructuredBody({
       if (!v) return <p>{profile.layers.rainfall.summary}</p>;
       return (
         <p className="text-[12.5px] leading-[1.5] text-[#434954]">
-          Annual normal{' '}
+          Annual normal (IMD 1971–2020 50-yr LPA / NASA POWER){' '}
           <strong className="font-mono-tabular text-[#141619]">{v.annual_mm} mm</strong>, with{' '}
           <strong className="font-mono-tabular text-[#141619]">
             {v.monsoon_mm} mm ({v.monsoon_pct}%)
@@ -138,13 +153,19 @@ function LayerStructuredBody({
       if (!v) return <p>{profile.layers.groundwater.summary}</p>;
       return (
         <div className="text-[12.5px] leading-[1.5] text-[#434954]">
-          <p>
-            <strong className="text-[#141619]">{v.aquifer}</strong> · Agency: {v.agency}.
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <strong className="text-[#141619]">{v.aquifer}</strong>
+            {!v.telemetry_available && (
+              <span className="inline-flex items-center rounded-[5px] border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-900">
+                No live telemetry
+              </span>
+            )}
+          </div>
+          <p className="mt-0.5 text-[12px]">Agency: {v.agency}.</p>
           <p className="mt-1 text-[12px]">
             {v.nearest_station
               ? `Nearest station ${v.nearest_station} (${v.distance_km} km): ${v.water_level_mbgl} mbgl.`
-              : 'Live GSDA / NWDP telemetry depth is unavailable outside Indian network reachability; aquifer classification is shown without fabricating depth.'}
+              : 'No live groundwater telemetry client is implemented; showing cited GSDA / CGWB regional aquifer classification without fabricating depth.'}
           </p>
         </div>
       );
@@ -189,18 +210,23 @@ function LayerStructuredBody({
       if (!v) return <p>{profile.layers.infra.summary}</p>;
       return (
         <div className="flex flex-col gap-2 text-[12px] text-[#434954]">
-          <div className="tabular flex flex-wrap gap-x-3 gap-y-1 text-[11.5px]">
+          <div className="tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px]">
             <span>Highways: {v.counts.highways}</span>
             <span>· Rail: {v.counts.railways}</span>
             <span>· Hospitals: {v.counts.hospitals}</span>
             <span>· Substations: {v.counts.substations}</span>
             <span>· Industrial: {v.counts.industrial}</span>
+            {v.truncated && (
+              <span className="rounded-[5px] border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                Truncated
+              </span>
+            )}
           </div>
           {v.features.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {v.features.map((f) => (
                 <button
-                  key={`${f.name}-${f.lat}`}
+                  key={f.osm_id ?? `${f.name}-${f.lat}-${f.lon}`}
                   type="button"
                   onClick={() => onFocusFeature(f)}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-[8px] border border-[rgba(20,22,25,0.12)] bg-[#f2f2ee] px-2 py-1 text-[11.5px] font-medium text-[#141619] hover:border-[#4f46e5] hover:bg-white"
@@ -219,17 +245,32 @@ function LayerStructuredBody({
     case 'forest': {
       const v = profile.layers.forest.value;
       if (!v) return <p>{profile.layers.forest.summary}</p>;
+      const bhuvanUnavailable = wmsCapabilities?.bhuvan_lulc_1516?.available === false;
       return (
         <div className="flex flex-col gap-2 text-[12px] text-[#434954]">
-          <p>
-            {v.summary} ({v.protected_count} protected, {v.wooded_count} wooded polygons · WMS{' '}
-            <code className="font-mono-tabular text-[11px] text-[#141619]">{v.bhuvan_layer}</code>).
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p>
+              {v.summary} ({v.protected_count} protected, {v.wooded_count} wooded/park polygons · WMS{' '}
+              <code className="font-mono-tabular text-[11px] text-[#141619]">{v.bhuvan_layer}</code>).
+            </p>
+            {v.truncated && (
+              <span className="rounded-[5px] border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                Truncated
+              </span>
+            )}
+          </div>
+          {v.features.length === 0 && (
+            <p className="rounded-[8px] border border-[rgba(20,22,25,0.10)] bg-[#f8f8f5] px-2.5 py-1.5 text-[11.5px] text-[#434954]">
+              {bhuvanUnavailable
+                ? `No forest data: 0 OSM forest polygons within ${profile.radius_km} km and ISRO Bhuvan LULC WMS is currently unavailable.`
+                : `No OSM forest/park polygons mapped within ${profile.radius_km} km. Enable ISRO Bhuvan LULC WMS in Layers for 1:50K canopy tiles.`}
+            </p>
+          )}
           {v.features.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {v.features.map((f) => (
                 <button
-                  key={`${f.name}-${f.lat}`}
+                  key={f.osm_id ?? `${f.name}-${f.lat}-${f.lon}`}
                   type="button"
                   onClick={() => onFocusFeature(f)}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-[8px] border border-[rgba(20,22,25,0.12)] bg-[#f2f2ee] px-2 py-1 text-[11.5px] font-medium text-[#141619] hover:border-[#15803d] hover:bg-white"
@@ -267,16 +308,18 @@ function LayerStructuredBody({
                   title={`Silt ${v.silt_pct}%`}
                 />
               </div>
-              <div className="font-mono-tabular mt-1 flex items-center justify-between text-[11px] text-[#434954]">
+              <div className="font-mono-tabular mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-[#434954]">
                 <span>Clay {v.clay_pct}%</span>
                 <span>Sand {v.sand_pct}%</span>
                 <span>Silt {v.silt_pct}%</span>
                 <span>pH {v.ph ?? 'N/A'}</span>
+                <span>SOC {v.soc_g_kg !== null ? `${v.soc_g_kg} g/kg` : 'N/A'}</span>
               </div>
             </div>
           )}
           <p className="font-mono-tabular text-[11.5px]">
-            Moisture: {v.moisture_m3_m3 ?? 'N/A'} m³/m³ · Temp (0 cm): {v.temp_0cm_c ?? 'N/A'}°C ·
+            {!hasTex && v.soc_g_kg !== null ? `SOC: ${v.soc_g_kg} g/kg · ` : ''}
+            Moisture (0–1 cm): {v.moisture_m3_m3 ?? 'N/A'} m³/m³ · Temp (0 cm): {v.temp_0cm_c ?? 'N/A'}°C ·
             Tier: {v.data_tier}
           </p>
         </div>
@@ -288,16 +331,23 @@ function LayerStructuredBody({
       if (!v) return <p>{profile.layers.surface_water.summary}</p>;
       return (
         <div className="flex flex-col gap-2 text-[12px] text-[#434954]">
-          <p>
-            <strong className="text-[#141619]">{v.basin_note}</strong> · Rivers/streams:{' '}
-            {v.counts.rivers_streams}, Dams/reservoirs: {v.counts.dams_reservoirs}, Lakes:{' '}
-            {v.counts.lakes_wetlands}, Canals: {v.counts.canals}.
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p>
+              <strong className="text-[#141619]">{v.basin_note}</strong> · Rivers/streams:{' '}
+              {v.counts.rivers_streams}, Dams/reservoirs: {v.counts.dams_reservoirs}, Lakes:{' '}
+              {v.counts.lakes_wetlands}, Canals: {v.counts.canals}.
+            </p>
+            {v.truncated && (
+              <span className="rounded-[5px] border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                Truncated
+              </span>
+            )}
+          </div>
           {v.features.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {v.features.map((f) => (
                 <button
-                  key={`${f.name}-${f.lat}`}
+                  key={f.osm_id ?? `${f.name}-${f.lat}-${f.lon}`}
                   type="button"
                   onClick={() => onFocusFeature(f)}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-[8px] border border-[rgba(20,22,25,0.12)] bg-[#f2f2ee] px-2 py-1 text-[11.5px] font-medium text-[#141619] hover:border-[#0369a1] hover:bg-white"
@@ -316,20 +366,58 @@ function LayerStructuredBody({
       const v = profile.layers.crops.value;
       if (!v) return <p>{profile.layers.crops.summary}</p>;
       return (
-        <div className="flex flex-col gap-1.5 text-[12px] text-[#434954]">
-          <p>
-            <span className="font-medium text-[#141619]">Agro-climatic zone:</span>{' '}
-            {v.agro_climatic_zone}
-          </p>
-          <p>
-            <span className="font-medium text-[#141619]">Kharif (inferred):</span>{' '}
-            {v.kharif_suitable.join(', ')}
-          </p>
-          <p>
-            <span className="font-medium text-[#141619]">Rabi (inferred):</span>{' '}
-            {v.rabi_suitable.join(', ')}
-          </p>
-          <p className="text-[11.5px] text-[#6c7380]">{v.season_summary}</p>
+        <div className="flex flex-col gap-2 text-[12px] text-[#434954]">
+          <div className="flex flex-col gap-1">
+            <p>
+              <span className="font-medium text-[#141619]">Agro-climatic zone:</span>{' '}
+              {v.agro_climatic_zone}
+            </p>
+            <p>
+              <span className="font-medium text-[#141619]">Kharif (inferred):</span>{' '}
+              {v.kharif_suitable.join(', ')}
+            </p>
+            <p>
+              <span className="font-medium text-[#141619]">Rabi (inferred):</span>{' '}
+              {v.rabi_suitable.join(', ')}
+            </p>
+            <p className="text-[11.5px] text-[#6c7380]">{v.season_summary}</p>
+          </div>
+          {v.mandi_records.length > 0 && (
+            <div className="overflow-x-auto rounded-[8px] border border-[rgba(20,22,25,0.10)] bg-[#fafaf8]">
+              <table className="w-full border-collapse text-left text-[11px]">
+                <thead>
+                  <tr className="border-b border-[rgba(20,22,25,0.08)] bg-[#f2f2ee] text-[#434954]">
+                    <th className="px-2 py-1.5 font-semibold">Commodity</th>
+                    <th className="px-2 py-1.5 font-semibold">Market</th>
+                    <th className="px-2 py-1.5 text-right font-semibold">Min / Max / Modal (₹/qtl)</th>
+                    <th className="px-2 py-1.5 text-right font-semibold">Date</th>
+                  </tr>
+                </thead>
+                <tbody className="font-mono-tabular divide-y divide-[rgba(20,22,25,0.06)]">
+                  {v.mandi_records.map((rec, i) => {
+                    const rangeParts = [
+                      rec.min_price_inr_qtl ?? '—',
+                      rec.max_price_inr_qtl ?? '—',
+                      rec.modal_price_inr_qtl,
+                    ];
+                    return (
+                      <tr key={`${rec.commodity}-${rec.market}-${i}`}>
+                        <td className="px-2 py-1 font-sans font-medium text-[#141619]">
+                          {rec.commodity}
+                        </td>
+                        <td className="px-2 py-1 font-sans text-[#434954]">{rec.market}</td>
+                        <td className="px-2 py-1 text-right text-[#141619]">
+                          {rangeParts[0]} / {rangeParts[1]} /{' '}
+                          <strong>{rangeParts[2]}</strong>
+                        </td>
+                        <td className="px-2 py-1 text-right text-[#6c7380]">{rec.arrival_date}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       );
     }
@@ -340,6 +428,7 @@ export function InsightsSheet({
   profile,
   enabledLayers,
   focusedLayer,
+  wmsCapabilities,
   isLoading,
   loadingLayerId,
   onRefreshLive,
@@ -381,6 +470,34 @@ export function InsightsSheet({
   ];
 
   const activeLayers = LAYER_META.filter((m) => enabledLayers[m.id]);
+
+  // Preserve user-toggled accordion state across parent re-renders
+  const [openLayerIds, setOpenLayerIds] = useState<Set<LayerId>>(() => {
+    if (focusedLayer) return new Set([focusedLayer]);
+    const first = activeLayers[0]?.id;
+    return first ? new Set([first]) : new Set();
+  });
+
+  useEffect(() => {
+    if (!focusedLayer) return;
+    setOpenLayerIds((prev) => {
+      if (prev.has(focusedLayer)) return prev;
+      const next = new Set(prev);
+      next.add(focusedLayer);
+      return next;
+    });
+  }, [focusedLayer]);
+
+  const handleToggleDetails = (id: LayerId, nextOpen: boolean) => {
+    setOpenLayerIds((prev) => {
+      const has = prev.has(id);
+      if (has === nextOpen) return prev;
+      const next = new Set(prev);
+      if (nextOpen) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
 
   return (
     <section
@@ -467,16 +584,18 @@ export function InsightsSheet({
           </p>
         ) : (
           <div className="flex flex-col gap-1.5">
-            {activeLayers.map((def, idx) => {
+            {activeLayers.map((def) => {
               const res: LayerResult<unknown> = profile.layers[def.id];
               const spec = LAYER_OVERLAY_SPECS[def.id];
               const isSolo = focusedLayer === def.id;
               const isFetching = loadingLayerId === def.id;
+              const isOpen = openLayerIds.has(def.id);
 
               return (
                 <details
                   key={def.id}
-                  open={isSolo || (focusedLayer === null && idx === 0)}
+                  open={isOpen}
+                  onToggle={(e) => handleToggleDetails(def.id, e.currentTarget.open)}
                   className={`group overflow-hidden rounded-[12px] border bg-white ${
                     isSolo ? 'border-[#1d4ed8]' : 'border-[rgba(20,22,25,0.10)]'
                   }`}
@@ -501,6 +620,7 @@ export function InsightsSheet({
                     <LayerStructuredBody
                       id={def.id}
                       profile={profile}
+                      wmsCapabilities={wmsCapabilities}
                       onFocusFeature={onFocusFeature}
                     />
 

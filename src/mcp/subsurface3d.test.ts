@@ -1,17 +1,72 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import type { AreaProfile } from '../types/geo';
+import { classifyDistrictAquifer } from './data/aquiferClass';
 import { MH_DISTRICTS } from './data/mhDistricts';
 import { MH_MINERALS_36 } from './data/mhMinerals';
 import { MH_SOIL_BY_DISTRICT } from './data/mhSoilByDistrict';
 import {
+  BEACON_OUTER_RADIUS,
   buildCutawayTerrainGeometry,
+  buildExportGeometryForMode,
+  computePiezometerPosition,
+  computeSafeCutFraction,
   deriveSubsurfaceComposition,
+  doesMineralFootprintIntersectBounds,
   evaluateWaterTableY,
+  mineralWorldY,
 } from './subsurface3d';
-import { buildSolidTerrainMesh, synthesizeFallbackTerrainGrid } from './terrain3d';
+import {
+  buildSolidTerrainMesh,
+  computeAreaBounds,
+  computeMeshSignedVolume,
+  exportGroupsToOBJ,
+  exportTrianglesToBinarySTL,
+  summarizeElevationArray,
+  type TerrainGridData,
+} from './terrain3d';
 
-function makeMockProfile(districtId: string, annualRainMm: number, measuredMbgl: number | null = null): AreaProfile {
+function makeAnalyticalGrid(
+  lat: number,
+  lon: number,
+  radiusKm: number,
+  rows: number,
+  elevFn: (u: number, v: number) => number,
+  name: string,
+  district: string
+): TerrainGridData {
+  const bounds = computeAreaBounds(lat, lon, radiusKm);
+  const elevations_m: number[] = [];
+  for (let r = 0; r < rows; r++) {
+    const v = r / (rows - 1);
+    for (let c = 0; c < rows; c++) {
+      const u = c / (rows - 1);
+      elevations_m.push(Math.round(elevFn(u, v) * 100) / 100);
+    }
+  }
+  const stats = summarizeElevationArray(elevations_m);
+  return {
+    center: { lat, lon, name, district },
+    radius_km: radiusKm,
+    bounds,
+    rows,
+    cols: rows,
+    spacing_m: Math.round((radiusKm * 2 * 1000) / Math.max(1, rows - 1)),
+    zoom: 13,
+    tile_count: 4,
+    elevations_m,
+    ...stats,
+    source: 'terrarium',
+    stale: false,
+    retrieved_at: new Date().toISOString(),
+  };
+}
+
+function makeMockProfile(
+  districtId: string,
+  annualRainMm: number,
+  measuredMbgl: number | null = null
+): AreaProfile {
   const dist = MH_DISTRICTS.find((d) => d.id === districtId)!;
   const mineral = MH_MINERALS_36[districtId];
   const soil = MH_SOIL_BY_DISTRICT[districtId];
@@ -133,81 +188,196 @@ function makeMockProfile(districtId: string, annualRainMm: number, measuredMbgl:
   };
 }
 
-test('Chandrapur derives Gondwana sedimentary aquifer with Coal, Limestone, and Iron Ore', () => {
-  const comp = deriveSubsurfaceComposition(makeMockProfile('chandrapur', 1240));
-  assert.equal(comp.hasAquifer, true);
-  assert.equal(comp.hasGroundwater, true);
-  assert.equal(comp.aquifer.archetype, 'gondwana_sedimentary');
-  assert.equal(comp.hasMajorMinerals, true);
-  const ids = comp.minerals.map((m) => m.id);
-  assert.ok(ids.includes('coal'), 'expected coal seam in Chandrapur');
-  assert.ok(ids.includes('iron_ore'), 'expected iron ore lode in Chandrapur');
-  assert.ok(ids.includes('limestone'), 'expected limestone stratum in Chandrapur');
+// === TASK 4: Honest vertical scale & never fabricating unmeasured groundwater depths ===
+
+test('Unmeasured groundwater sets depthMbgl=null and explicit schematic label (never fabricates numbers)', () => {
+  const comp = deriveSubsurfaceComposition(makeMockProfile('pune', 1100, null));
+  assert.equal(comp.isSchematicSubsurface, true);
+  assert.ok(comp.verticalScaleLabel.includes('Not to Vertical Scale'));
+  assert.equal(comp.groundwater.isMeasured, false);
+  assert.equal(comp.groundwater.depthMbgl, null);
+  assert.equal(comp.groundwater.label, 'Depth: not measured (schematic)');
 });
 
-test('Kolhapur derives high-rainfall laterite aquifer and shallow plateau bauxite lens', () => {
-  const comp = deriveSubsurfaceComposition(makeMockProfile('kolhapur', 2250));
-  assert.equal(comp.aquifer.archetype, 'laterite');
-  assert.equal(comp.hasMajorMinerals, true);
-  assert.equal(comp.minerals[0].id, 'bauxite');
-  assert.equal(comp.minerals[0].geometryKind, 'lens');
-  assert.ok(comp.groundwater.depthMbgl < 10, `expected shallow water table < 10 m, got ${comp.groundwater.depthMbgl}`);
-});
-
-test('Pune honestly models fractured basalt aquifer without fabricating metallic ore belts', () => {
-  const comp = deriveSubsurfaceComposition(makeMockProfile('pune', 1100));
-  assert.equal(comp.aquifer.archetype, 'fractured_basalt');
-  assert.equal(comp.hasMajorMinerals, false);
-  assert.ok(comp.minerals.some((m) => m.id === 'deccan_basalt' && m.category === 'host'));
-});
-
-test('Akola detects Purna alluvial saline belt and honors measured well telemetry', () => {
+test('Measured groundwater telemetry preserves exact depthMbgl and measured label', () => {
   const comp = deriveSubsurfaceComposition(makeMockProfile('akola', 780, 9.4));
   assert.equal(comp.aquifer.archetype, 'alluvial');
   assert.equal(comp.groundwater.isSalineBelt, true);
   assert.equal(comp.groundwater.isMeasured, true);
   assert.equal(comp.groundwater.depthMbgl, 9.4);
+  assert.equal(comp.groundwater.label, '9.4 m bgl (measured)');
 });
 
-test('Gadchiroli derives Archaean crystalline aquifer and Surjagarh hematite iron ore', () => {
-  const comp = deriveSubsurfaceComposition(makeMockProfile('gadchiroli', 1520));
-  assert.equal(comp.aquifer.archetype, 'crystalline');
+// === TASK 3.1: Shared mineralWorldY + real MH_MINERAL_DEPOSITS bounds filtering ===
+
+test('mineralWorldY provides unified single-source depth parity for Chandrapur Coal, Limestone, Iron Ore', () => {
+  const comp = deriveSubsurfaceComposition(makeMockProfile('chandrapur', 1240));
+  assert.equal(comp.aquifer.archetype, 'gondwana_sedimentary');
   assert.equal(comp.hasMajorMinerals, true);
-  assert.ok(comp.minerals.some((m) => m.id === 'iron_ore'));
+  const ids = comp.minerals.map((m) => m.id);
+  assert.ok(ids.includes('coal') && ids.includes('iron_ore') && ids.includes('limestone'));
+
+  const baseThickness = 2.15;
+  for (const spec of comp.minerals) {
+    const y = mineralWorldY(spec, baseThickness);
+    const expected = Math.max(0.28, Math.min(baseThickness - 0.18, baseThickness * (1 - spec.depthFrac)));
+    assert.ok(Math.abs(y - expected) < 1e-6);
+    assert.ok(y >= 0.28 && y <= baseThickness - 0.18);
+  }
 });
 
-test('evaluateWaterTableY stays strictly below surface and above plinth floor across the terrain', () => {
-  const profile = makeMockProfile('nagpur', 1180);
-  const grid = synthesizeFallbackTerrainGrid(21.1458, 79.0882, 4, 'Nagpur', 'Nagpur', profile.terrain.value);
-  const mesh = buildSolidTerrainMesh(grid, { resolution: 32, exaggeration: 2.6, worldSize: 10, baseThickness: 2.2 });
-  const comp = deriveSubsurfaceComposition(profile, grid);
+test('Mineral formations filter against real MH_MINERAL_DEPOSITS footprints when grid.bounds is provided', () => {
+  const chandrapurProfile = makeMockProfile('chandrapur', 1240);
 
+  // Ballarpur–Chandrapur coalfield square (19.85, 79.35) -> intersects Coal & Limestone, NOT Lohara Iron Ore (20.38, 79.72)
+  const ballarpurGrid = makeAnalyticalGrid(
+    19.85,
+    79.35,
+    4,
+    24,
+    (u) => 200 + u * 25,
+    'Ballarpur',
+    'Chandrapur'
+  );
+  assert.equal(doesMineralFootprintIntersectBounds('coal', ballarpurGrid.bounds), true);
+  assert.equal(doesMineralFootprintIntersectBounds('iron_ore', ballarpurGrid.bounds), false);
+
+  const compBallarpur = deriveSubsurfaceComposition(chandrapurProfile, ballarpurGrid);
+  assert.equal(compBallarpur.hasMajorMinerals, true);
+  assert.ok(compBallarpur.minerals.some((m) => m.id === 'coal'));
+  assert.ok(!compBallarpur.minerals.some((m) => m.id === 'iron_ore'));
+
+  // Square far from any mapped deposit in Ratnagiri falls back honestly to host rock
+  const ratnagiriProfile = makeMockProfile('ratnagiri', 3200);
+  const ratnagiriCityGrid = makeAnalyticalGrid(
+    16.9902,
+    73.312,
+    4,
+    24,
+    (u) => 40 + u * 80,
+    'Ratnagiri',
+    'Ratnagiri'
+  );
+  const compRatnagiri = deriveSubsurfaceComposition(ratnagiriProfile, ratnagiriCityGrid);
+  assert.equal(compRatnagiri.hasMajorMinerals, false);
+  assert.ok(compRatnagiri.minerals.some((m) => m.id === 'deccan_basalt'));
+});
+
+// === TASK 3.2: Deterministic zero-noise water table ===
+
+test('evaluateWaterTableY is deterministic (zero fbm2D noise) and strictly below surface / above floor', () => {
+  const profile = makeMockProfile('nagpur', 1180);
+  // Completely flat DEM -> water table must be 100% constant across all (x, z)
+  const flatGrid = makeAnalyticalGrid(21.1458, 79.0882, 4, 24, () => 310, 'Nagpur Flat', 'Nagpur');
+  const flatMesh = buildSolidTerrainMesh(flatGrid, { resolution: 24, exaggeration: 2.0, worldSize: 10, baseThickness: 2.15 });
+  const flatComp = deriveSubsurfaceComposition(profile, flatGrid);
+  const refY = evaluateWaterTableY(0, 0, flatMesh, flatComp);
+  for (let x = -4; x <= 4; x += 2) {
+    for (let z = -4; z <= 4; z += 2) {
+      assert.ok(
+        Math.abs(evaluateWaterTableY(x, z, flatMesh, flatComp) - refY) < 1e-6,
+        'flat DEM must produce flat water table with zero fbm2D noise'
+      );
+    }
+  }
+
+  // Sloped DEM -> water table stays strictly below surface & above plinth floor
+  const slopedGrid = makeAnalyticalGrid(21.1458, 79.0882, 4, 24, (u, v) => 280 + u * 160 + v * 90, 'Nagpur Slope', 'Nagpur');
+  const slopedMesh = buildSolidTerrainMesh(slopedGrid, { resolution: 24, exaggeration: 2.6, worldSize: 10, baseThickness: 2.15 });
+  const slopedComp = deriveSubsurfaceComposition(profile, slopedGrid);
   for (let x = -4.5; x <= 4.5; x += 1.5) {
     for (let z = -4.5; z <= 4.5; z += 1.5) {
-      const surfaceY = mesh.groundHeightAt(x, z);
-      const waterY = evaluateWaterTableY(x, z, mesh, comp);
-      assert.ok(waterY >= 0.25, `water table ${waterY} dropped below base floor`);
-      assert.ok(waterY < surfaceY - 0.1, `water table ${waterY} poked through surface ${surfaceY}`);
+      const surfaceY = slopedMesh.groundHeightAt(x, z);
+      const waterY = evaluateWaterTableY(x, z, slopedMesh, slopedComp);
+      assert.ok(waterY >= 0.25);
+      assert.ok(waterY <= surfaceY - 0.14 + 1e-6);
     }
   }
 });
 
-test('buildCutawayTerrainGeometry cleanly removes SE corner and generates +X/+Z interior cross-section walls', () => {
+// === TASK 3.3, 3.4, 3.5: Piezometer in solid rock, beacon-safe cutaway >= 0.56, L-shaped bottom cap ===
+
+test('Cutaway guarantees beacon clearance (>= 0.56), piezometer in solid rock, and non-overlapping L-shaped bottom cap', () => {
   const profile = makeMockProfile('chandrapur', 1240);
-  const grid = synthesizeFallbackTerrainGrid(20.0968, 79.5046, 4, 'Chandrapur', 'Chandrapur', profile.terrain.value);
-  const mesh = buildSolidTerrainMesh(grid, { resolution: 32, exaggeration: 2.4, worldSize: 10, baseThickness: 2.2 });
-  const cut = buildCutawayTerrainGeometry(mesh, 0.54);
+  const grid = makeAnalyticalGrid(19.96, 79.3, 4, 48, (u, v) => 190 + u * 65 + v * 40, 'Chandrapur', 'Chandrapur');
+  const mesh = buildSolidTerrainMesh(grid, { resolution: 48, exaggeration: 2.4, worldSize: 10, baseThickness: 2.15 });
+  const comp = deriveSubsurfaceComposition(profile, grid);
 
-  assert.ok(cut.cutTopIndices.length > 0 && cut.cutTopIndices.length < mesh.topIndices.length);
-  assert.ok(cut.cutOuterWallPositions.length > 0 && cut.cutOuterWallPositions.length < mesh.wallPositions.length);
-  assert.ok(cut.cutInnerWallPositions.length > 0);
-  assert.equal(cut.cutInnerWallPositions.length, cut.cutInnerWallNormals.length);
-
-  let hasPosX = false;
-  let hasPosZ = false;
-  for (let i = 0; i < cut.cutInnerWallNormals.length; i += 3) {
-    if (cut.cutInnerWallNormals[i] > 0.5) hasPosX = true;
-    if (cut.cutInnerWallNormals[i + 2] > 0.5) hasPosZ = true;
+  for (const res of [16, 48, 96]) {
+    const safeFrac = computeSafeCutFraction(10, res);
+    assert.ok(safeFrac >= 0.56, `safeCutFraction ${safeFrac} < 0.56 for res=${res}`);
   }
-  assert.ok(hasPosX && hasPosZ, 'interior cross-section walls must expose both +X and +Z faces');
+
+  const cut = buildCutawayTerrainGeometry(mesh);
+  // Task 3.4: Beacon sits at (0,0) with outer radius 0.272 -> cut corner must be strictly beyond radius + margin
+  assert.ok(cut.cutWorldX >= BEACON_OUTER_RADIUS + 0.05, `cutWorldX=${cut.cutWorldX} risks beacon overhang`);
+  assert.ok(cut.cutWorldZ >= BEACON_OUTER_RADIUS + 0.05, `cutWorldZ=${cut.cutWorldZ} risks beacon overhang`);
+
+  // Task 3.3: Piezometer lies strictly inside intact solid rock (x < cutWorldX && z < cutWorldZ)
+  const piezo = computePiezometerPosition(mesh, comp, cut.cutWorldX, cut.cutWorldZ, 'cutaway');
+  assert.ok(piezo.x < cut.cutWorldX, `piezometer x=${piezo.x} is not inside solid rock (< ${cut.cutWorldX})`);
+  assert.ok(piezo.z < cut.cutWorldZ, `piezometer z=${piezo.z} is not inside solid rock (< ${cut.cutWorldZ})`);
+  assert.ok(Math.abs(piezo.surfaceY - mesh.groundHeightAt(piezo.x, piezo.z)) < 1e-6);
+
+  // Task 3.5: L-shaped bottom cap has ZERO vertices inside the removed SE cavity (x > cutWorldX && z > cutWorldZ)
+  assert.ok(cut.cutBottomPositions.length > 0);
+  for (let i = 0; i < cut.cutBottomPositions.length; i += 3) {
+    const bx = cut.cutBottomPositions[i];
+    const by = cut.cutBottomPositions[i + 1];
+    const bz = cut.cutBottomPositions[i + 2];
+    assert.equal(by, 0);
+    assert.ok(
+      !(bx > cut.cutWorldX + 1e-4 && bz > cut.cutWorldZ + 1e-4),
+      `L-shaped bottom cap leaked into SE cavity at (${bx}, ${bz}) > (${cut.cutWorldX}, ${cut.cutWorldZ})`
+    );
+  }
+});
+
+// === TASK 3.6: Mode-aware watertight STL/OBJ exports for Solid, Cutaway, and Exploded ===
+
+test('Mode-aware STL and OBJ exports produce valid watertight manifolds for Solid, Cutaway, and Exploded modes', () => {
+  const grid = makeAnalyticalGrid(18.76, 73.45, 4, 24, (u, v) => 610 + u * 140 + v * 70, 'Waksai', 'Pune');
+  const mesh = buildSolidTerrainMesh(grid, { resolution: 24, exaggeration: 2.4, worldSize: 10, baseThickness: 2.15 });
+
+  const solidExp = buildExportGeometryForMode(mesh, 'solid');
+  const cutExp = buildExportGeometryForMode(mesh, 'cutaway');
+  const explodedExp = buildExportGeometryForMode(mesh, 'exploded');
+
+  const solidVol = computeMeshSignedVolume(solidExp.triangles);
+  const cutVol = computeMeshSignedVolume(cutExp.triangles);
+  const explodedVol = computeMeshSignedVolume(explodedExp.triangles);
+
+  assert.ok(solidVol > 100, `solid volume ${solidVol} must be positive`);
+  assert.ok(cutVol > 60 && cutVol < solidVol * 0.9, `cutaway volume ${cutVol} must be watertight & smaller than solid ${solidVol}`);
+  assert.ok(explodedVol > 50, `exploded plates volume ${explodedVol} must be positive`);
+
+  for (const exp of [solidExp, cutExp, explodedExp]) {
+    const stl = exportTrianglesToBinarySTL(exp.triangles, mesh.worldSize, 120);
+    assert.equal(stl.byteLength, 84 + exp.triangleCount * 50);
+    const dv = new DataView(stl.buffer, stl.byteOffset, stl.byteLength);
+    assert.equal(dv.getUint32(80, true), exp.triangleCount);
+
+    // Check sampled triangle normals are unit vectors
+    for (let t = 0; t < Math.min(20, exp.triangleCount); t++) {
+      const off = 84 + t * 50;
+      const nx = dv.getFloat32(off, true);
+      const ny = dv.getFloat32(off + 4, true);
+      const nz = dv.getFloat32(off + 8, true);
+      const len = Math.hypot(nx, ny, nz);
+      assert.ok(Math.abs(len - 1) < 1e-3, `non-unit STL normal length ${len} in mode ${exp.mode}`);
+    }
+
+    const obj = exportGroupsToOBJ(exp.groups, `test_${exp.mode}`);
+    assert.ok(obj.includes('o test_') && obj.includes('f '));
+  }
+});
+
+test('2D classifyDistrictAquifer and 3D deriveSubsurfaceComposition agree across all 36 Maharashtra districts', () => {
+  assert.equal(MH_DISTRICTS.length, 36);
+  for (const dist of MH_DISTRICTS) {
+    const cls2d = classifyDistrictAquifer(dist.aquifer, dist.agro_zone);
+    const comp3d = deriveSubsurfaceComposition(makeMockProfile(dist.id, 1000));
+    assert.equal(comp3d.aquifer.archetype, cls2d.archetype);
+    assert.equal(comp3d.groundwater.isSalineBelt, cls2d.isSalineBelt);
+  }
 });

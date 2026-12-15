@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Box,
   Check,
   ChevronDown,
@@ -15,6 +16,7 @@ import {
   Loader2,
   MapPin,
   Mountain,
+  RefreshCw,
   Waves,
   X,
 } from 'lucide-react';
@@ -23,17 +25,23 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  buildExportGeometryForMode,
   deriveSubsurfaceComposition,
   type CompositionMode,
 } from '../mcp/subsurface3d';
 import {
+  buildClippedCoastalWaterTriangles,
   buildSolidTerrainMesh,
+  computeHillshadeFactor,
+  exportGroupsToOBJ,
   exportTerrainBlueprintSVG,
-  exportTerrainToBinarySTL,
-  exportTerrainToOBJ,
-  generateScultaPipeScript,
+  exportTrianglesToBinarySTL,
+  formatTerrainExportSlug,
+  formatTerrainModalTitle,
+  generateOpenScadTerrainExport,
   sampleDrapeColor,
-  synthesizeFallbackTerrainGrid,
+  sampleMeshElevationAtUV,
+  shouldFetchSquareProfile,
   type DrawnSquareBounds,
   type SolidTerrainMeshData,
   type TerrainDrapeMode,
@@ -41,7 +49,7 @@ import {
 } from '../mcp/terrain3d';
 import { clamp01, extractMarchingSquaresSegments } from '../mcp/spatialFields';
 import type { AreaProfile, LayerId } from '../types/geo';
-import { buildComposedTerrainAssembly } from './subsurface3dBuilder';
+import { buildComposedTerrainAssembly, disposeObject3D } from './subsurface3dBuilder';
 
 type CameraPreset = 'iso' | 'top' | 'front' | 'side';
 
@@ -128,27 +136,11 @@ function buildSurfaceCanvasTexture(
 
   const res = mesh.resolution;
   const elev = mesh.sampledElevations;
-  let sMin = Infinity;
-  let sMax = -Infinity;
-  for (let i = 0; i < elev.length; i++) {
-    if (elev[i] < sMin) sMin = elev[i];
-    if (elev[i] > sMax) sMax = elev[i];
-  }
-  const reliefSpan = Math.max(1, sMax - sMin);
-
-  const sampleBilinear = (u: number, v: number): number => {
-    const gx = clamp01(u) * (res - 1);
-    const gy = clamp01(v) * (res - 1);
-    const c0 = Math.min(res - 2, Math.floor(gx));
-    const r0 = Math.min(res - 2, Math.floor(gy));
-    const fx = gx - c0;
-    const fy = gy - r0;
-    const e00 = elev[r0 * res + c0];
-    const e10 = elev[r0 * res + c0 + 1];
-    const e01 = elev[(r0 + 1) * res + c0];
-    const e11 = elev[(r0 + 1) * res + c0 + 1];
-    return e00 + (e10 - e00) * fx + (e01 - e00 + (e00 - e10 - e01 + e11) * fx) * fy;
-  };
+  const sMin = mesh.sampledMinM;
+  const reliefSpan = mesh.reliefSpanM;
+  const spanM = Math.max(200, grid.radius_km * 2 * 1000);
+  const pixelCellM = spanM / (texSize - 1);
+  const eps = 1 / (texSize - 1);
 
   for (let py = 0; py < texSize; py++) {
     const v = py / (texSize - 1);
@@ -156,14 +148,22 @@ function buildSurfaceCanvasTexture(
     for (let px = 0; px < texSize; px++) {
       const u = px / (texSize - 1);
       const lon = grid.bounds.west + u * (grid.bounds.east - grid.bounds.west);
-      const e = sampleBilinear(u, v);
+      const e = sampleMeshElevationAtUV(mesh, u, v);
       const eNorm = clamp01((e - sMin) / reliefSpan);
 
-      // Subtle analytic slope ambient shading for crisp relief legibility even top-down
-      const eps = 1 / texSize;
-      const dzdx = (sampleBilinear(u + eps, v) - sampleBilinear(u - eps, v)) / reliefSpan;
-      const dzdy = (sampleBilinear(u, v + eps) - sampleBilinear(u, v - eps)) / reliefSpan;
-      const shade = clamp01(0.95 - dzdx * 3.2 - dzdy * 2.6) * 0.24 + 0.82;
+      // True central-difference hillshade in [0.65, 1.0] (flat = 1.0, zero >255 highlight clipping)
+      const eLeft = sampleMeshElevationAtUV(mesh, u - eps, v);
+      const eRight = sampleMeshElevationAtUV(mesh, u + eps, v);
+      const eUp = sampleMeshElevationAtUV(mesh, u, v - eps);
+      const eDown = sampleMeshElevationAtUV(mesh, u, v + eps);
+      const shade = computeHillshadeFactor(
+        eLeft,
+        eRight,
+        eUp,
+        eDown,
+        pixelCellM,
+        mesh.exaggeration
+      );
 
       const [r, g, b] = sampleDrapeColor(drapeMode, lat, lon, eNorm, profile);
       const idx = (py * texSize + px) * 4;
@@ -245,20 +245,6 @@ function buildCardinalPlateTexture(letter: string, accent = false): THREE.Canvas
   return tex;
 }
 
-function disposeObject3D(root: THREE.Object3D) {
-  root.traverse((obj) => {
-    if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
-      obj.geometry?.dispose();
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of mats) {
-        if (!m) continue;
-        if ('map' in m && m.map instanceof THREE.Texture) m.map.dispose();
-        m.dispose();
-      }
-    }
-  });
-}
-
 export function Terrain3DModal({
   profile,
   focusedLayer,
@@ -285,46 +271,102 @@ export function Terrain3DModal({
   const [showMinerals, setShowMinerals] = useState<boolean>(true);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('iso');
   const [dockExpanded, setDockExpanded] = useState<boolean>(true);
-  const [scultaDrawerOpen, setScultaDrawerOpen] = useState<boolean>(false);
+  const [cadDrawerOpen, setCadDrawerOpen] = useState<boolean>(false);
   const [copiedScript, setCopiedScript] = useState<boolean>(false);
 
   const activeSquare = useDrawnBounds && customSquare ? customSquare : null;
+  const needsSquareProfile = useMemo(
+    () => shouldFetchSquareProfile(profile, activeSquare),
+    [profile, activeSquare]
+  );
+
+  // Task 2: Resolve AreaProfile for drawn square center when > 1 km from parent profile
+  const [squareProfile, setSquareProfile] = useState<AreaProfile | null>(null);
+  const [isLoadingSquareProfile, setIsLoadingSquareProfile] = useState<boolean>(false);
+  const [squareProfileError, setSquareProfileError] = useState<string | null>(null);
+  const [profileRetryNonce, setProfileRetryNonce] = useState<number>(0);
+
+  useEffect(() => {
+    if (!needsSquareProfile || !activeSquare) {
+      setSquareProfile(null);
+      setIsLoadingSquareProfile(false);
+      setSquareProfileError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setIsLoadingSquareProfile(true);
+    setSquareProfileError(null);
+    setSquareProfile(null);
+
+    const q = `${activeSquare.centerLat.toFixed(5)},${activeSquare.centerLon.toFixed(5)}`;
+    const rKm = Math.max(0.5, Math.min(15, Number((activeSquare.spanKm * 0.5).toFixed(2))));
+    fetch(`/api/profile?q=${encodeURIComponent(q)}&radius_km=${rKm}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(payload?.error || `Failed to resolve district profile (HTTP ${res.status})`);
+        }
+        return (await res.json()) as AreaProfile;
+      })
+      .then((resolved) => {
+        if (!cancelled) {
+          setSquareProfile(resolved);
+          setIsLoadingSquareProfile(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
+          setSquareProfileError(
+            err instanceof Error ? err.message : 'Unable to resolve area profile for drawn square'
+          );
+          setIsLoadingSquareProfile(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [needsSquareProfile, activeSquare, profileRetryNonce]);
+
+  const effectiveProfile: AreaProfile | null = needsSquareProfile ? squareProfile : profile;
+
   const targetLat = activeSquare ? activeSquare.centerLat : profile.place.lat;
   const targetLon = activeSquare ? activeSquare.centerLon : profile.place.lon;
+  const targetDistrict = effectiveProfile?.place.district ?? profile.place.district;
   const targetLabel = activeSquare
-    ? `Drawn Square (${activeSquare.centerLat.toFixed(4)}°N, ${activeSquare.centerLon.toFixed(4)}°E)`
+    ? effectiveProfile
+      ? `${effectiveProfile.place.short_name} (${activeSquare.spanKm.toFixed(1)} km square)`
+      : `Drawn Square (${activeSquare.centerLat.toFixed(4)}°N, ${activeSquare.centerLon.toFixed(4)}°E)`
     : profile.place.short_name;
 
-  const [grid, setGrid] = useState<TerrainGridData>(() =>
-    synthesizeFallbackTerrainGrid(
-      targetLat,
-      targetLon,
-      activeSquare ? activeSquare.spanKm * 0.5 : 4,
-      targetLabel,
-      profile.place.district,
-      profile.terrain.value,
-      10,
-      10,
-      activeSquare
-    )
-  );
+  // Task 1: Real AWS Terrarium DEM grid (96x96 default, ZERO fallback synthesis, explicit error + retry)
+  const [grid, setGrid] = useState<TerrainGridData | null>(null);
   const [isLoadingDem, setIsLoadingDem] = useState<boolean>(true);
+  const [demError, setDemError] = useState<string | null>(null);
+  const [demRetryNonce, setDemRetryNonce] = useState<number>(0);
+
   const [hoverProbe, setHoverProbe] = useState<{ lat: number; lon: number; elevM: number } | null>(
     null
   );
 
-  // Fetch real Copernicus DEM 90m elevation grid for exact drawn square or selected area
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
     setIsLoadingDem(true);
+    setDemError(null);
 
     const params = new URLSearchParams({
       lat: String(targetLat),
       lon: String(targetLon),
       radius_km: String(activeSquare ? activeSquare.spanKm * 0.5 : radiusKm),
+      grid_size: '96',
       name: targetLabel,
-      district: profile.place.district,
+      district: targetDistrict,
     });
     if (activeSquare) {
       params.set('south', String(activeSquare.south));
@@ -332,38 +374,29 @@ export function Terrain3DModal({
       params.set('north', String(activeSquare.north));
       params.set('east', String(activeSquare.east));
     }
-    if (profile.terrain.value) {
-      params.set('base_elev', String(profile.terrain.value.elevation_m));
-      params.set('slope_deg', String(profile.terrain.value.slope_deg));
-      params.set('aspect_deg', String(profile.terrain.value.aspect_deg));
-      params.set('relief_m', String(profile.terrain.value.relief_m));
-    }
 
     fetch(`/api/terrain-grid?${params.toString()}`, { signal: controller.signal })
-      .then((res) => {
-        if (!res.ok) throw new Error('DEM fetch failed');
-        return res.json() as Promise<TerrainGridData>;
+      .then(async (res) => {
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(payload?.error || `Terrarium DEM request failed (HTTP ${res.status})`);
+        }
+        return (await res.json()) as TerrainGridData;
       })
       .then((liveGrid) => {
         if (!cancelled) {
           setGrid(liveGrid);
+          setDemError(null);
           setIsLoadingDem(false);
         }
       })
-      .catch(() => {
-        if (!cancelled) {
-          setGrid(
-            synthesizeFallbackTerrainGrid(
-              targetLat,
-              targetLon,
-              activeSquare ? activeSquare.spanKm * 0.5 : radiusKm,
-              targetLabel,
-              profile.place.district,
-              profile.terrain.value,
-              10,
-              10,
-              activeSquare
-            )
+      .catch((err) => {
+        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
+          setGrid(null);
+          setDemError(
+            err instanceof Error
+              ? err.message
+              : 'Real DEM elevation tiles are temporarily unavailable.'
           );
           setIsLoadingDem(false);
         }
@@ -373,32 +406,62 @@ export function Terrain3DModal({
       cancelled = true;
       controller.abort();
     };
-  }, [
-    targetLat,
-    targetLon,
-    targetLabel,
-    activeSquare,
-    profile.place.district,
-    profile.terrain.value,
-    radiusKm,
-  ]);
+  }, [targetLat, targetLon, targetLabel, targetDistrict, activeSquare, radiusKm, demRetryNonce]);
 
-  // Build watertight 3D mesh with deep 2.15 geological pedestal for clear subsurface stratigraphy
+  // Build watertight 3D mesh at native 96x96 DEM resolution (zero procedural noise)
   const solidMesh = useMemo(
-    () => buildSolidTerrainMesh(grid, { resolution: 48, exaggeration, worldSize: 10, baseThickness: 2.15 }),
+    () =>
+      grid
+        ? buildSolidTerrainMesh(grid, {
+            resolution: grid.rows,
+            exaggeration,
+            worldSize: 10,
+            baseThickness: 2.15,
+          })
+        : null,
     [grid, exaggeration]
   );
 
-  // Derive real district subsurface geology (soil, groundwater table, aquifer archetype, visual minerals)
+  // Derive subsurface composition strictly from the resolved effectiveProfile & grid.bounds
   const composition = useMemo(
-    () => deriveSubsurfaceComposition(profile, grid),
-    [profile, grid]
+    () => (effectiveProfile ? deriveSubsurfaceComposition(effectiveProfile, grid) : null),
+    [effectiveProfile, grid]
   );
 
-  const scultaScript = useMemo(
-    () => generateScultaPipeScript(grid, exaggeration, drapeMode),
-    [grid, exaggeration, drapeMode]
+  const fileSlug = useMemo(
+    () =>
+      effectiveProfile
+        ? formatTerrainExportSlug(effectiveProfile, activeSquare, radiusKm)
+        : 'maharashtra_terrain',
+    [effectiveProfile, activeSquare, radiusKm]
   );
+
+  const modalTitle = useMemo(() => {
+    if (effectiveProfile) {
+      return formatTerrainModalTitle(effectiveProfile, activeSquare);
+    }
+    if (activeSquare) {
+      return `Resolving Drawn Square (${activeSquare.centerLat.toFixed(3)}°N, ${activeSquare.centerLon.toFixed(3)}°E)…`;
+    }
+    return `${profile.place.short_name} · 3D Terrain Solid`;
+  }, [effectiveProfile, activeSquare, profile.place.short_name]);
+
+  const openScadBundle = useMemo(
+    () => (grid ? generateOpenScadTerrainExport(grid, exaggeration, 120, fileSlug) : null),
+    [grid, exaggeration, fileSlug]
+  );
+
+  // Mode-aware export geometry (Solid / Cutaway / Exploded)
+  const exportGeometry = useMemo(
+    () => (solidMesh ? buildExportGeometryForMode(solidMesh, compositionMode) : null),
+    [solidMesh, compositionMode]
+  );
+
+  // Latest drape/contour refs so Effect A doesn't rebuild the scene graph when only drape/contours toggle
+  const drapeModeRef = useRef<TerrainDrapeMode>(drapeMode);
+  const showContoursRef = useRef<boolean>(showContours);
+  drapeModeRef.current = drapeMode;
+  showContoursRef.current = showContours;
 
   // Refs for persistent Three.js objects (created once, updated cleanly without recreating renderer)
   const sceneCtxRef = useRef<{
@@ -413,8 +476,8 @@ export function Terrain3DModal({
     renderNow: () => void;
     requestRender: () => void;
     flyToPreset: (preset: CameraPreset) => void;
-    latestGrid: TerrainGridData;
-    latestMesh: SolidTerrainMeshData;
+    latestGrid: TerrainGridData | null;
+    latestMesh: SolidTerrainMeshData | null;
   } | null>(null);
 
   // Keep latest grid/mesh in ref for raycasting hover probe
@@ -467,7 +530,6 @@ export function Terrain3DModal({
     scene.background = new THREE.Color(0xeae8e1);
     scene.fog = new THREE.Fog(0xeae8e1, 25, 58);
 
-    // Procedural IBL reflections via RoomEnvironment (zero external HDR assets)
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envRT.texture;
@@ -485,7 +547,6 @@ export function Terrain3DModal({
     controls.maxPolarAngle = Math.PI * 0.485;
     controls.update();
 
-    // Classic cartographic raking NW sunlight + cool sky fill + subtle rim
     const hemi = new THREE.HemisphereLight(0xdcebff, 0x7c7060, 0.62);
     scene.add(hemi);
 
@@ -509,7 +570,6 @@ export function Terrain3DModal({
     rimLight.position.set(11, 7, 10);
     scene.add(rimLight);
 
-    // Studio drafting floor, subtle grid, soft radial contact shadow, and beveled Sculta plinth collar
     const staticStudioGroup = new THREE.Group();
 
     const gridHelper = new THREE.GridHelper(32, 32, 0xc7c4ba, 0xd8d5cc);
@@ -529,7 +589,6 @@ export function Terrain3DModal({
     shadowPlane.position.y = -0.335;
     staticStudioGroup.add(shadowPlane);
 
-    // Architectural beveled Sculta CAD plinth base sitting flush beneath terrain block (y = 0 -> -0.33)
     const plinthShape = new THREE.Shape();
     const ph = 5.18;
     const corner = 0.22;
@@ -552,27 +611,28 @@ export function Terrain3DModal({
     });
     plinthGeo.rotateX(Math.PI / 2);
     plinthGeo.translate(0, -0.055, 0);
-    const plinthMat = new THREE.MeshStandardMaterial({
-      color: 0x2a2b2f,
-      roughness: 0.42,
-      metalness: 0.18,
-    });
-    const plinthMesh = new THREE.Mesh(plinthGeo, plinthMat);
+    const plinthMesh = new THREE.Mesh(
+      plinthGeo,
+      new THREE.MeshStandardMaterial({
+        color: 0x2a2b2f,
+        roughness: 0.42,
+        metalness: 0.18,
+      })
+    );
     plinthMesh.receiveShadow = !isSoftwareGl;
     staticStudioGroup.add(plinthMesh);
 
-    // Subtle metallic trim collar at y = 0 separating terrain cutaway from CAD plinth
-    const collarGeo = new THREE.BoxGeometry(10.08, 0.045, 10.08);
-    const collarMat = new THREE.MeshStandardMaterial({
-      color: 0xb89c6e,
-      roughness: 0.35,
-      metalness: 0.55,
-    });
-    const collarMesh = new THREE.Mesh(collarGeo, collarMat);
+    const collarMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(10.08, 0.045, 10.08),
+      new THREE.MeshStandardMaterial({
+        color: 0xb89c6e,
+        roughness: 0.35,
+        metalness: 0.55,
+      })
+    );
     collarMesh.position.y = -0.022;
     staticStudioGroup.add(collarMesh);
 
-    // Cardinal direction floor plates (N, E, S, W) anchored flush on studio floor
     const cardinals: Array<{ letter: string; x: number; z: number; accent?: boolean }> = [
       { letter: 'N', x: 0, z: -5.95, accent: true },
       { letter: 'S', x: 0, z: 5.95 },
@@ -595,7 +655,6 @@ export function Terrain3DModal({
     const terrainRoot = new THREE.Group();
     scene.add(terrainRoot);
 
-    // Software-WebGL-safe on-demand render scheduler with wall-clock camera tween
     let dirty = false;
     let painting = false;
     let disposed = false;
@@ -714,7 +773,6 @@ export function Terrain3DModal({
       tween = null;
     });
 
-    // ResizeObserver so canvas adapts smoothly without clipping
     const ro = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
@@ -727,7 +785,7 @@ export function Terrain3DModal({
     });
     ro.observe(container);
 
-    // Hover raycast elevation probe (throttled)
+    // Task 5.2: Hover raycast probe sampling `mesh.sampledElevations` directly at hit UV (within < 0.5 m of DEM)
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let lastProbeTs = 0;
@@ -737,23 +795,26 @@ export function Terrain3DModal({
       if (now - lastProbeTs < 45) return;
       lastProbeTs = now;
       const ctx = sceneCtxRef.current;
-      if (!ctx || !ctx.topMeshRef) return;
+      if (!ctx || !ctx.topMeshRef || !ctx.latestGrid || !ctx.latestMesh) return;
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
       const hits = raycaster.intersectObject(ctx.topMeshRef, false);
       if (hits.length > 0) {
-        const pt = hits[0].point;
+        const hit = hits[0];
         const g = ctx.latestGrid;
         const m = ctx.latestMesh;
-        const u = clamp01((pt.x + m.worldSize * 0.5) / m.worldSize);
-        const v = clamp01((pt.z + m.worldSize * 0.5) / m.worldSize);
+        const u = hit.uv
+          ? clamp01(hit.uv.x)
+          : clamp01((hit.point.x + m.worldSize * 0.5) / m.worldSize);
+        const v = hit.uv
+          ? clamp01(1 - hit.uv.y)
+          : clamp01((hit.point.z + m.worldSize * 0.5) / m.worldSize);
         const lat = g.bounds.north - v * (g.bounds.north - g.bounds.south);
         const lon = g.bounds.west + u * (g.bounds.east - g.bounds.west);
-        const elevNorm = clamp01((pt.y - ctx.surfaceLiftY - m.baseThickness) / Math.max(0.001, m.targetReliefY));
-        const elevM = Math.round((g.min_m + elevNorm * g.relief_m) * 10) / 10;
-        setHoverProbe({ lat, lon, elevM });
+        const exactElevM = sampleMeshElevationAtUV(m, u, v);
+        setHoverProbe({ lat, lon, elevM: Math.round(exactElevM * 10) / 10 });
       } else {
         setHoverProbe(null);
       }
@@ -779,6 +840,8 @@ export function Terrain3DModal({
       latestMesh: solidMesh,
     };
 
+    renderNow();
+
     return () => {
       delete document.body.dataset.terrain3dOpen;
       disposed = true;
@@ -797,7 +860,7 @@ export function Terrain3DModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Rebuild terrain mesh, geological subsurface composition, coastal sea plane, and grounded 3D pins
+  // Effect A: Rebuild 3D geometry assembly when DEM, composition, mode, or structural toggles change
   useEffect(() => {
     const ctx = sceneCtxRef.current;
     if (!ctx) return;
@@ -806,14 +869,19 @@ export function Terrain3DModal({
     ctx.terrainRoot.clear();
     ctx.topMeshRef = null;
 
+    if (!grid || !solidMesh || !composition || !effectiveProfile) {
+      ctx.renderNow();
+      return;
+    }
+
     const maxAniso = ctx.renderer.capabilities.getMaxAnisotropy();
 
     const surfaceTex = buildSurfaceCanvasTexture(
       grid,
       solidMesh,
-      drapeMode,
-      showContours,
-      profile,
+      drapeModeRef.current,
+      showContoursRef.current,
+      effectiveProfile,
       maxAniso
     );
 
@@ -837,32 +905,41 @@ export function Terrain3DModal({
     ctx.topMeshRef = topMesh;
     ctx.surfaceLiftY = surfaceLiftY;
 
-    // Coastal Sea-Level Water Plane ONLY when area touches coastline (min_m <= 4m) and not exploded
-    if (grid.min_m <= 4 && grid.relief_m > 10 && compositionMode !== 'exploded') {
-      const seaY = solidMesh.elevationToWorldY(Math.max(grid.min_m + 0.5, 1.5));
-      const waterMesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(solidMesh.worldSize - 0.04, solidMesh.worldSize - 0.04),
-        new THREE.MeshPhysicalMaterial({
-          color: 0x0284c7,
-          roughness: 0.18,
-          metalness: 0.05,
-          transparent: true,
-          opacity: 0.34,
-          depthWrite: false,
-        })
+    // Task 5.3: Strictly clipped coastal water mesh (DEM <= 0.5 m only, clipped out of cutaway SE quadrant)
+    if (compositionMode !== 'exploded') {
+      const coastal = buildClippedCoastalWaterTriangles(
+        solidMesh,
+        0.5,
+        compositionMode === 'cutaway' ? { cutWorldX, cutWorldZ } : null
       );
-      waterMesh.rotation.x = -Math.PI / 2;
-      waterMesh.position.y = seaY;
-      ctx.terrainRoot.add(waterMesh);
+      if (coastal) {
+        const coastalGeo = new THREE.BufferGeometry();
+        coastalGeo.setAttribute('position', new THREE.BufferAttribute(coastal.positions, 3));
+        coastalGeo.setAttribute('uv', new THREE.BufferAttribute(coastal.uvs, 2));
+        coastalGeo.computeVertexNormals();
+        const coastalMesh = new THREE.Mesh(
+          coastalGeo,
+          new THREE.MeshStandardMaterial({
+            color: 0x0284c7,
+            roughness: 0.2,
+            metalness: 0.08,
+            transparent: true,
+            opacity: 0.42,
+            depthWrite: false,
+          })
+        );
+        coastalMesh.renderOrder = 3;
+        ctx.terrainRoot.add(coastalMesh);
+      }
     }
 
-    // Grounded Composite 3D Pins (Selected Site Beacon + Mapped Feature Pins)
+    // Grounded Composite 3D Pins (Selected Site Beacon + Mapped Feature Pins from effectiveProfile)
     if (showPins) {
       const half = solidMesh.worldSize * 0.5;
       const pinsGroup = new THREE.Group();
       pinsGroup.position.y = surfaceLiftY;
 
-      // Center Selected Site Beacon (anchored flush at groundHeightAt(0,0))
+      // Center Selected Site Beacon (anchored flush at groundHeightAt(0,0); guaranteed clear of cutaway >= 0.56)
       const centerY = solidMesh.groundHeightAt(0, 0);
       const beaconGroup = new THREE.Group();
       beaconGroup.position.set(0, centerY, 0);
@@ -903,8 +980,8 @@ export function Terrain3DModal({
 
       pinsGroup.add(beaconGroup);
 
-      // Mapped Landmarks inside the terrain bounding box (skip pins over removed SE corner in Cutaway mode)
-      const inBoundsMarkers = profile.markers
+      // Mapped Landmarks inside the terrain bounding box from effectiveProfile
+      const inBoundsMarkers = effectiveProfile.markers
         .filter(
           (m) =>
             m.lat <= grid.bounds.north &&
@@ -950,7 +1027,6 @@ export function Terrain3DModal({
       ctx.terrainRoot.add(pinsGroup);
     }
 
-    // Render immediately so first frame and every composition/drape/relief change paint with zero lag
     ctx.renderNow();
   }, [
     grid,
@@ -960,68 +1036,128 @@ export function Terrain3DModal({
     showGroundwater,
     showAquifer,
     showMinerals,
-    drapeMode,
-    showContours,
     showWireframe,
     showPins,
-    profile,
+    effectiveProfile,
   ]);
+
+  // Effect B (Task 3.7): Fast surface texture swap on drapeMode / showContours toggle WITHOUT rebuilding scene graph
+  useEffect(() => {
+    const ctx = sceneCtxRef.current;
+    if (!ctx || !ctx.topMeshRef || !grid || !solidMesh || !effectiveProfile) return;
+    const mat = ctx.topMeshRef.material;
+    if (!(mat instanceof THREE.MeshStandardMaterial)) return;
+
+    const maxAniso = ctx.renderer.capabilities.getMaxAnisotropy();
+    const nextTex = buildSurfaceCanvasTexture(
+      grid,
+      solidMesh,
+      drapeMode,
+      showContours,
+      effectiveProfile,
+      maxAniso
+    );
+    const oldTex = mat.map;
+    mat.map = nextTex;
+    mat.needsUpdate = true;
+    if (oldTex && oldTex !== nextTex) {
+      oldTex.dispose();
+    }
+    ctx.renderNow();
+    // Only swap texture when drapeMode or showContours change; full rebuild effect handles grid/mesh/profile changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drapeMode, showContours]);
 
   const handleSelectCamera = useCallback((preset: CameraPreset) => {
     setCameraPreset(preset);
     sceneCtxRef.current?.flyToPreset(preset);
   }, []);
 
-  const fileSlug = `${profile.place.district.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Math.round(radiusKm * 2)}km`;
-
-  const triggerDownload = useCallback((blob: Blob, filename: string, toastLabel: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-    onToast(toastLabel);
-  }, [onToast]);
+  const triggerDownload = useCallback(
+    (blob: Blob, filename: string, toastLabel: string) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      onToast(toastLabel);
+    },
+    [onToast]
+  );
 
   const handleExportSTL = () => {
-    const bytes = exportTerrainToBinarySTL(solidMesh, 120);
+    if (!solidMesh || !exportGeometry) return;
+    const bytes = exportTrianglesToBinarySTL(
+      exportGeometry.triangles,
+      solidMesh.worldSize,
+      120,
+      `Maharashtra Geo MCP 3D Terrain (${exportGeometry.modeLabel}, mm)`
+    );
     const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     triggerDownload(
       new Blob([buffer], { type: 'model/stl' }),
-      `${fileSlug}_sculta_terrain.stl`,
-      `Exported watertight 3D-printable STL (${solidMesh.triangleCount.toLocaleString()} tris)`
+      `${fileSlug}_${compositionMode}_terrain.stl`,
+      `Exported ${exportGeometry.modeLabel} Binary STL (${exportGeometry.triangleCount.toLocaleString()} tris)`
     );
   };
 
   const handleExportOBJ = () => {
-    const obj = exportTerrainToOBJ(solidMesh, `${fileSlug}_terrain`);
+    if (!solidMesh || !exportGeometry) return;
+    const obj = exportGroupsToOBJ(
+      exportGeometry.groups,
+      `${fileSlug}_${compositionMode}_terrain`,
+      `Mode: ${exportGeometry.modeLabel}, Exaggeration: ${solidMesh.exaggeration.toFixed(2)}x`
+    );
     triggerDownload(
       new Blob([obj], { type: 'text/plain;charset=utf-8' }),
-      `${fileSlug}_sculta_terrain.obj`,
-      `Exported Wavefront OBJ solid mesh (${solidMesh.triangleCount.toLocaleString()} tris)`
+      `${fileSlug}_${compositionMode}_terrain.obj`,
+      `Exported ${exportGeometry.modeLabel} Wavefront OBJ (${exportGeometry.triangleCount.toLocaleString()} tris)`
     );
   };
 
   const handleExportBlueprintSVG = () => {
+    if (!grid) return;
     const svg = exportTerrainBlueprintSVG(grid, exaggeration);
     triggerDownload(
       new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }),
-      `${fileSlug}_sculta_blueprint.svg`,
-      `Exported dimensioned Sculta elevation blueprint (.svg)`
+      `${fileSlug}_elevation_blueprint.svg`,
+      `Exported dimensioned elevation blueprint (.svg)`
+    );
+  };
+
+  const handleDownloadOpenScad = () => {
+    if (!openScadBundle) return;
+    triggerDownload(
+      new Blob([openScadBundle.scad], { type: 'text/plain;charset=utf-8' }),
+      openScadBundle.scadFilename,
+      `Downloaded OpenSCAD script (${openScadBundle.scadFilename})`
+    );
+  };
+
+  const handleDownloadHeightmapDat = () => {
+    if (!openScadBundle) return;
+    triggerDownload(
+      new Blob([openScadBundle.dat], { type: 'text/plain;charset=utf-8' }),
+      openScadBundle.datFilename,
+      `Downloaded ${openScadBundle.rows}×${openScadBundle.cols} DEM heightmap (${openScadBundle.datFilename})`
     );
   };
 
   const handleCopyScript = async () => {
+    if (!openScadBundle) return;
     try {
-      await navigator.clipboard.writeText(scultaScript);
+      await navigator.clipboard.writeText(openScadBundle.scad);
       setCopiedScript(true);
-      onToast('Copied Sculta-Pipe CAD script');
+      onToast('Copied executable OpenSCAD script');
       window.setTimeout(() => setCopiedScript(false), 1800);
     } catch {
       onToast('Clipboard unavailable');
     }
   };
+
+  const isBusy = isLoadingDem || isLoadingSquareProfile;
+  const activeError = demError || squareProfileError;
 
   return (
     <div
@@ -1033,43 +1169,136 @@ export function Terrain3DModal({
       {/* Full-Viewport 3D WebGL Canvas (Zero backdrop-blur overlays anywhere on top!) */}
       <div ref={mountRef} className="h-full w-full cursor-grab active:cursor-grabbing" />
 
-      {/* Compact Top Header Bar (solid surface, no backdrop-blur over WebGL) */}
-      <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex items-center gap-3 rounded-[14px] border border-[rgba(20,22,25,0.12)] bg-white px-3.5 py-2 shadow-[0_6px_20px_rgba(20,22,25,0.10)]">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[#141619] text-white">
-            <Mountain className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="truncate text-[13.5px] font-semibold text-[#141619]">
-                {activeSquare ? `Selected Square · ${profile.place.district}` : `${profile.place.short_name} · 3D Terrain Solid`}
-              </h2>
-              {isLoadingDem && (
-                <span className="inline-flex items-center gap-1 rounded-[6px] bg-[#eff6ff] px-1.5 py-0.5 text-[10.5px] font-medium text-[#1d4ed8]">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                  DEM
-                </span>
-              )}
-            </div>
-            <div className="font-mono-tabular flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#525866]">
-              <span>
-                {grid.min_m}–{grid.max_m} m ASL
-              </span>
-              <span>·</span>
-              <span>Relief {grid.relief_m} m</span>
-              <span>·</span>
-              <span>
-                {(grid.radius_km * 2).toFixed(1)}×{(grid.radius_km * 2).toFixed(1)} km
-              </span>
-              <span className="hidden md:inline">· {grid.source}</span>
+      {/* Explicit Loading State Overlay when awaiting real Terrarium DEM or drawn square profile */}
+      {isBusy && !grid && !activeError && (
+        <div
+          data-testid="terrain3d-loading"
+          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center"
+        >
+          <div className="flex items-center gap-3 rounded-[14px] border border-[rgba(20,22,25,0.14)] bg-white px-5 py-3.5 shadow-[0_12px_28px_rgba(20,22,25,0.14)]">
+            <Loader2 className="h-5 w-5 animate-spin text-[#1d4ed8]" />
+            <div>
+              <div className="text-[13px] font-semibold text-[#141619]">
+                {isLoadingSquareProfile
+                  ? 'Resolving Drawn Square District & Geology…'
+                  : 'Fetching Real Terrarium DEM Tiles (96×96)…'}
+              </div>
+              <div className="text-[11px] text-[#525866]">
+                Sampling ≤30 m elevation tiles with zero synthetic terrain
+              </div>
             </div>
           </div>
         </div>
+      )}
 
-        {/* Right Controls: Live Elevation Probe + Sculta-Pipe + Close */}
+      {/* Explicit Error + Retry Overlay (never falls back to synthetic terrain or stale district profile) */}
+      {activeError && (
+        <div
+          data-testid="terrain3d-error"
+          className="absolute inset-0 z-20 flex items-center justify-center p-4"
+        >
+          <div className="w-[min(440px,100%)] rounded-[16px] border border-red-200 bg-white p-5 shadow-[0_16px_40px_rgba(20,22,25,0.18)]">
+            <div className="mb-2 flex items-center gap-2 text-red-700">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              <h3 className="text-[14px] font-semibold">
+                {demError ? 'Real DEM Tiles Unavailable' : 'Drawn Square Profile Lookup Failed'}
+              </h3>
+            </div>
+            <p className="mb-4 text-[12.5px] leading-relaxed text-[#434954]">
+              {activeError}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-8 cursor-pointer rounded-[8px] border border-[rgba(20,22,25,0.14)] bg-white px-3 text-[12px] font-medium text-[#141619] hover:bg-[#f4f4f1]"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (demError) setDemRetryNonce((n) => n + 1);
+                  if (squareProfileError) setProfileRetryNonce((n) => n + 1);
+                }}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[8px] bg-[#141619] px-3.5 text-[12px] font-medium text-white hover:bg-[#2a2d33]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Compact Top Header Bar (solid surface, no backdrop-blur over WebGL) */}
+      <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-start justify-between gap-2">
+        <div className="flex flex-col gap-1.5">
+          <div className="pointer-events-auto flex items-center gap-3 rounded-[14px] border border-[rgba(20,22,25,0.12)] bg-white px-3.5 py-2 shadow-[0_6px_20px_rgba(20,22,25,0.10)]">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[#141619] text-white">
+              <Mountain className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="truncate text-[13.5px] font-semibold text-[#141619]">
+                  {modalTitle}
+                </h2>
+                {isBusy && (
+                  <span className="inline-flex items-center gap-1 rounded-[6px] bg-[#eff6ff] px-1.5 py-0.5 text-[10.5px] font-medium text-[#1d4ed8]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {isLoadingSquareProfile ? 'Profile' : 'DEM'}
+                  </span>
+                )}
+              </div>
+              <div className="font-mono-tabular flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#525866]">
+                {grid ? (
+                  <>
+                    <span>
+                      {grid.min_m}–{grid.max_m} m ASL
+                    </span>
+                    <span>·</span>
+                    <span>Relief {grid.relief_m} m</span>
+                    <span>·</span>
+                    <span>
+                      {(grid.radius_km * 2).toFixed(1)}×{(grid.radius_km * 2).toFixed(1)} km
+                    </span>
+                    <span>·</span>
+                    <span>
+                      {grid.rows}×{grid.cols} ({grid.spacing_m} m)
+                    </span>
+                    <span className="hidden md:inline">
+                      · {grid.source_label || `${grid.source}${grid.zoom !== undefined ? ` z${grid.zoom}` : ''}`}
+                    </span>
+                  </>
+                ) : (
+                  <span>Awaiting real Terrarium DEM elevation grid…</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Task 4.1: Explicit In-Scene Vertical Scale / Schematic Stratigraphy Disclosure Badge */}
+          {composition && (
+            <div
+              data-testid="vertical-scale-badge"
+              className="pointer-events-auto inline-flex w-fit items-center gap-2 rounded-[10px] border border-[rgba(20,22,25,0.12)] bg-white px-2.5 py-1 text-[10.5px] text-[#434954] shadow-[0_4px_12px_rgba(20,22,25,0.08)]"
+            >
+              <span className="font-semibold text-[#141619]">
+                Surface: True Scale ×{exaggeration.toFixed(1)}
+              </span>
+              <span className="text-[#94a3b8]">|</span>
+              <span>{composition.verticalScaleLabel}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Right Controls: Live Elevation Probe + OpenSCAD + Close */}
         <div className="pointer-events-auto flex items-center gap-2">
           {hoverProbe && (
-            <div className="font-mono-tabular hidden items-center gap-2 rounded-[12px] border border-[rgba(20,22,25,0.12)] bg-white px-3 py-2 text-[11.5px] text-[#141619] shadow-[0_4px_14px_rgba(20,22,25,0.08)] md:flex">
+            <div
+              data-testid="terrain-hover-probe"
+              className="font-mono-tabular hidden items-center gap-2 rounded-[12px] border border-[rgba(20,22,25,0.12)] bg-white px-3 py-2 text-[11.5px] text-[#141619] shadow-[0_4px_14px_rgba(20,22,25,0.08)] md:flex"
+            >
               <Compass className="h-3.5 w-3.5 text-[#1d4ed8]" />
               <span>
                 {hoverProbe.lat.toFixed(4)}°N, {hoverProbe.lon.toFixed(4)}°E
@@ -1080,15 +1309,16 @@ export function Terrain3DModal({
 
           <button
             type="button"
-            onClick={() => setScultaDrawerOpen((prev) => !prev)}
-            className={`inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-[12px] border px-3 text-[12.5px] font-medium shadow-[0_4px_14px_rgba(20,22,25,0.08)] transition-colors ${
-              scultaDrawerOpen
+            disabled={!openScadBundle}
+            onClick={() => setCadDrawerOpen((prev) => !prev)}
+            className={`inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-[12px] border px-3 text-[12.5px] font-medium shadow-[0_4px_14px_rgba(20,22,25,0.08)] transition-colors disabled:opacity-50 ${
+              cadDrawerOpen
                 ? 'border-[#141619] bg-[#141619] text-white'
                 : 'border-[rgba(20,22,25,0.12)] bg-white text-[#141619] hover:bg-[#f4f4f1]'
             }`}
           >
             <Code2 className="h-4 w-4" />
-            <span className="hidden sm:inline">Sculta-Pipe</span>
+            <span className="hidden sm:inline">OpenSCAD</span>
           </button>
 
           <button
@@ -1102,30 +1332,52 @@ export function Terrain3DModal({
         </div>
       </div>
 
-      {/* Dismissible Sculta-Pipe Script Sheet (top-right, solid surface) */}
-      {scultaDrawerOpen && (
-        <div className="absolute top-[64px] right-3 z-30 w-[min(460px,calc(100%-24px))] rounded-[14px] border border-[rgba(20,22,25,0.14)] bg-white p-3.5 shadow-[0_14px_34px_rgba(20,22,25,0.16)]">
-          <div className="mb-2 flex items-center justify-between gap-2">
+      {/* Task 5.4: Dismissible Executable OpenSCAD Script + Heightmap .dat Drawer */}
+      {cadDrawerOpen && openScadBundle && (
+        <div
+          data-testid="openscad-drawer"
+          className="absolute top-[64px] right-3 z-30 w-[min(500px,calc(100%-24px))] rounded-[14px] border border-[rgba(20,22,25,0.14)] bg-white p-3.5 shadow-[0_14px_34px_rgba(20,22,25,0.16)]"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-[12.5px] font-semibold text-[#141619]">
-                Sculta-Pipe Declarative CAD Script
+                Executable OpenSCAD Terrain Export
               </div>
               <div className="text-[11px] text-[#6c7380]">
-                Watertight manifold ({solidMesh.triangleCount.toLocaleString()} tris) · Compatible with{' '}
-                <span className="font-mono">wrong-nebula/sculta</span>
+                {openScadBundle.rows}×{openScadBundle.cols} DEM ({openScadBundle.spacing_m} m) ·
+                Keep <span className="font-mono">{openScadBundle.datFilename}</span> alongside{' '}
+                <span className="font-mono">.scad</span>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleCopyScript()}
-              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[rgba(20,22,25,0.12)] bg-[#f7f7f4] px-2.5 text-[11.5px] font-medium text-[#141619] hover:bg-[#ecece6]"
-            >
-              {copiedScript ? <Check className="h-3.5 w-3.5 text-[#15803d]" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>{copiedScript ? 'Copied' : 'Copy'}</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleDownloadHeightmapDat}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[rgba(20,22,25,0.12)] bg-[#f7f7f4] px-2 text-[11px] font-medium text-[#141619] hover:bg-[#ecece6]"
+              >
+                <Download className="h-3 w-3" />
+                <span>.dat</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadOpenScad}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[rgba(20,22,25,0.12)] bg-[#f7f7f4] px-2 text-[11px] font-medium text-[#141619] hover:bg-[#ecece6]"
+              >
+                <Download className="h-3 w-3" />
+                <span>.scad</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyScript()}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] bg-[#141619] px-2.5 text-[11px] font-medium text-white hover:bg-[#2a2d33]"
+              >
+                {copiedScript ? <Check className="h-3.5 w-3.5 text-[#86efac]" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedScript ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
           </div>
           <pre className="max-h-[250px] overflow-auto rounded-[10px] bg-[#18191c] p-3 font-mono text-[11px] leading-relaxed text-[#e5e7eb]">
-            {scultaScript}
+            {openScadBundle.scad}
           </pre>
         </div>
       )}
@@ -1133,7 +1385,7 @@ export function Terrain3DModal({
       {/* Single Collapsible Bottom Control Dock (Unobstructed 3D Center, Solid Surface) */}
       <div className="pointer-events-none absolute right-3 bottom-3 left-3 z-20 flex justify-center">
         <div className="pointer-events-auto w-[min(1220px,100%)] rounded-[16px] border border-[rgba(20,22,25,0.14)] bg-white shadow-[0_12px_32px_rgba(20,22,25,0.14)]">
-          {/* Primary Compact Row: Composition Mode + Camera Presets + Span + Exports */}
+          {/* Primary Compact Row: Composition Mode + Camera Presets + Span + Mode-Aware Exports */}
           <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5 lg:flex-nowrap">
             {/* 3D Geological Composition Modes */}
             <div className="flex shrink-0 items-center gap-1">
@@ -1159,7 +1411,7 @@ export function Terrain3DModal({
               </div>
             </div>
 
-            {/* Sculta 4-View Camera Presets */}
+            {/* 4-View Camera Presets */}
             <div className="flex shrink-0 items-center gap-1">
               <span className="mr-0.5 hidden text-[10.5px] font-semibold tracking-wide text-[#6c7380] uppercase xl:inline">
                 View
@@ -1262,28 +1514,33 @@ export function Terrain3DModal({
               </button>
             </div>
 
-            {/* Sculta CAD Export Bar + Expand/Collapse */}
+            {/* Mode-Aware CAD Export Bar + Expand/Collapse */}
             <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
+                disabled={!exportGeometry}
+                title={exportGeometry ? `Export ${exportGeometry.modeLabel} Binary STL` : 'Waiting for DEM'}
                 onClick={handleExportSTL}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] bg-[#141619] px-2 text-[11px] font-medium whitespace-nowrap text-white transition-colors hover:bg-[#2a2d33]"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] bg-[#141619] px-2 text-[11px] font-medium whitespace-nowrap text-white transition-colors hover:bg-[#2a2d33] disabled:opacity-45"
               >
                 <Box className="h-3 w-3" />
                 <span>.STL</span>
               </button>
               <button
                 type="button"
+                disabled={!exportGeometry}
+                title={exportGeometry ? `Export ${exportGeometry.modeLabel} Wavefront OBJ` : 'Waiting for DEM'}
                 onClick={handleExportOBJ}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] border border-[rgba(20,22,25,0.14)] bg-white px-2 text-[11px] font-medium whitespace-nowrap text-[#141619] transition-colors hover:bg-[#f2f2ee]"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] border border-[rgba(20,22,25,0.14)] bg-white px-2 text-[11px] font-medium whitespace-nowrap text-[#141619] transition-colors hover:bg-[#f2f2ee] disabled:opacity-45"
               >
                 <Download className="h-3 w-3" />
                 <span>.OBJ</span>
               </button>
               <button
                 type="button"
+                disabled={!grid}
                 onClick={handleExportBlueprintSVG}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] border border-[rgba(20,22,25,0.14)] bg-white px-2 text-[11px] font-medium whitespace-nowrap text-[#141619] transition-colors hover:bg-[#f2f2ee]"
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[7px] border border-[rgba(20,22,25,0.14)] bg-white px-2 text-[11px] font-medium whitespace-nowrap text-[#141619] transition-colors hover:bg-[#f2f2ee] disabled:opacity-45"
               >
                 <FileCode2 className="h-3 w-3" />
                 <span>.SVG</span>
@@ -1343,7 +1600,7 @@ export function Terrain3DModal({
                     }`}
                   >
                     <Gem className="h-3 w-3" />
-                    <span>{composition.hasMajorMinerals ? 'Minerals' : 'Host Rock'}</span>
+                    <span>{composition?.hasMajorMinerals ? 'Minerals' : 'Host Rock'}</span>
                   </button>
                 </div>
 
@@ -1386,56 +1643,62 @@ export function Terrain3DModal({
               </div>
 
               {/* Compact Geological Composition Key Strip */}
-              <div
-                data-testid="subsurface-composition-key"
-                className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-[rgba(20,22,25,0.06)] bg-[#f9f9f6] px-3 py-1.5 text-[11px] text-[#434954] rounded-b-[16px]"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/15"
-                    style={{ backgroundColor: composition.soilColorHex }}
-                  />
-                  <strong className="font-semibold text-[#141619]">Soil:</strong>
-                  <span className="max-w-[175px] truncate">{composition.soilLabel}</span>
-                </span>
-
-                {composition.hasGroundwater && (
+              {composition && (
+                <div
+                  data-testid="subsurface-composition-key"
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-b-[16px] border-t border-[rgba(20,22,25,0.06)] bg-[#f9f9f6] px-3 py-1.5 text-[11px] text-[#434954]"
+                >
                   <span className="inline-flex items-center gap-1.5">
                     <span
                       className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/15"
-                      style={{ backgroundColor: composition.groundwater.waterColorHex }}
+                      style={{ backgroundColor: composition.soilColorHex }}
                     />
-                    <strong className="font-semibold text-[#141619]">Water Table:</strong>
-                    <span className="font-mono-tabular">{composition.groundwater.label}</span>
+                    <strong className="font-semibold text-[#141619]">Soil:</strong>
+                    <span className="max-w-[175px] truncate">{composition.soilLabel}</span>
                   </span>
-                )}
 
-                {composition.hasAquifer && (
-                  <span className="inline-flex items-center gap-1.5">
-                    <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/15"
-                      style={{ backgroundColor: composition.aquifer.colorHex }}
-                    />
-                    <strong className="font-semibold text-[#141619]">Aquifer:</strong>
-                    <span className="max-w-[230px] truncate">{composition.aquifer.name}</span>
-                  </span>
-                )}
-
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <strong className="font-semibold text-[#141619]">
-                    {composition.hasMajorMinerals ? 'Minerals:' : 'Subsurface Rock:'}
-                  </strong>
-                  {composition.minerals.map((m) => (
-                    <span key={m.id} className="inline-flex items-center gap-1">
+                  {composition.hasGroundwater && (
+                    <span className="inline-flex items-center gap-1.5">
                       <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/20"
-                        style={{ backgroundColor: m.colorHex }}
+                        className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/15"
+                        style={{ backgroundColor: composition.groundwater.waterColorHex }}
                       />
-                      <span>{m.shortLabel}</span>
+                      <strong className="font-semibold text-[#141619]">Water Table:</strong>
+                      <span className="font-mono-tabular">{composition.groundwater.label}</span>
                     </span>
-                  ))}
-                </span>
-              </div>
+                  )}
+
+                  {composition.hasAquifer && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/15"
+                        style={{ backgroundColor: composition.aquifer.colorHex }}
+                      />
+                      <strong className="font-semibold text-[#141619]">Aquifer:</strong>
+                      <span className="max-w-[230px] truncate">{composition.aquifer.name}</span>
+                    </span>
+                  )}
+
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <strong className="font-semibold text-[#141619]">
+                      {composition.hasMajorMinerals ? 'Minerals:' : 'Subsurface Rock:'}
+                    </strong>
+                    {composition.minerals.map((m) => (
+                      <span key={m.id} className="inline-flex items-center gap-1">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-[3px] border border-black/20"
+                          style={{ backgroundColor: m.colorHex }}
+                        />
+                        <span>{m.shortLabel}</span>
+                      </span>
+                    ))}
+                  </span>
+
+                  <span className="ml-auto hidden text-[10.5px] text-[#6c7380] xl:inline">
+                    Subsurface schematic (not to vertical scale)
+                  </span>
+                </div>
+              )}
             </>
           )}
         </div>

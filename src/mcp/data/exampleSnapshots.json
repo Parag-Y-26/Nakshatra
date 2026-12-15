@@ -1,0 +1,1204 @@
+{
+  "waksai": {
+    "place": {
+      "display_name": "Waksai, Mawal Subdistrict, Pune District, Maharashtra",
+      "short_name": "Waksai, Pune District",
+      "district": "Pune",
+      "division": "Pune",
+      "lat": 18.76363,
+      "lon": 73.45275,
+      "bbox": [
+        18.74566,
+        73.43378,
+        18.7816,
+        73.47172
+      ],
+      "source": "Static example snapshot captured 2026-12-15 via buildAreaProfile",
+      "confidence": "medium"
+    },
+    "district_summary": {
+      "district_id": "pune",
+      "district_name": "Pune",
+      "division": "Pune",
+      "resolution_method": "polygon"
+    },
+    "radius_km": 2,
+    "generated_at": "2026-12-15T09:50:14.598Z",
+    "duration_ms": 17922,
+    "terrain": {
+      "layer": "terrain",
+      "status": "ok",
+      "summary": "629 m elevation, 3.9° slope facing SE (relief 61 m)",
+      "value": {
+        "elevation_m": 629,
+        "slope_deg": 3.9,
+        "aspect_deg": 151.9,
+        "aspect_cardinal": "SE",
+        "relief_m": 61,
+        "stencil": [
+          {
+            "label": "center",
+            "lat": 18.76363,
+            "lon": 73.45275,
+            "elevation_m": 629
+          },
+          {
+            "label": "north",
+            "lat": 18.76812,
+            "lon": 73.45275,
+            "elevation_m": 677
+          },
+          {
+            "label": "south",
+            "lat": 18.75914,
+            "lon": 73.45275,
+            "elevation_m": 617
+          },
+          {
+            "label": "east",
+            "lat": 18.76363,
+            "lon": 73.45749,
+            "elevation_m": 616
+          },
+          {
+            "label": "west",
+            "lat": 18.76363,
+            "lon": 73.44801,
+            "elevation_m": 648
+          }
+        ]
+      },
+      "provenance": {
+        "source": "Open-Meteo Elevation (Copernicus DEM 90m)",
+        "url": "https://api.open-meteo.com/v1/elevation",
+        "kind": "snapshot",
+        "retrieved_at": "2026-12-15T09:50:14.598Z",
+        "as_of": "2024",
+        "license": "CC BY 4.0 / Copernicus DEM",
+        "confidence": "medium",
+        "stale": false
+      },
+      "warnings": []
+    },
+    "layers": {
+      "aqi": {
+        "layer": "aqi",
+        "status": "ok",
+        "summary": "EAQI 78 (Poor) · PM2.5 42.6 µg/m³, modeled",
+        "value": {
+          "eaqi": 78,
+          "pm2_5": 42.6,
+          "pm10": 45.5,
+          "no2": 2.5,
+          "o3": 156,
+          "status_label": "Poor",
+          "cpcb_station_note": "Zero-key CAMS modeled surface AQI."
+        },
+        "provenance": {
+          "source": "Open-Meteo Air Quality (CAMS)",
+          "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T14:30",
+          "license": "CC BY 4.0 / Copernicus CAMS",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": [
+          "No CPCB station verified within 25 km; value is CAMS modeled, not measured."
+        ]
+      },
+      "wind": {
+        "layer": "wind",
+        "status": "ok",
+        "summary": "10m wind 1.9 km/h (gusts 15.1 km/h, 287°), 30-yr mean 2.69 m/s",
+        "value": {
+          "speed_10m_kmh": 1.9,
+          "gusts_10m_kmh": 15.1,
+          "direction_deg": 287,
+          "speed_80m_kmh": 3.5,
+          "climatology_ann_ms": 2.69
+        },
+        "provenance": {
+          "source": "Open-Meteo Forecast + NASA POWER Climatology",
+          "url": "https://api.open-meteo.com/v1/forecast",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T15:15",
+          "license": "CC BY 4.0 / NASA Open Data",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": []
+      },
+      "rainfall": {
+        "layer": "rainfall",
+        "status": "ok",
+        "summary": "1693.5 mm/yr normal · 91.1% Jun–Sep monsoon share",
+        "value": {
+          "annual_mm": 1693.5,
+          "monsoon_mm": 1542.6,
+          "monsoon_pct": 91.1,
+          "monthly_mm": [
+            0.9,
+            1.4,
+            5,
+            3.6,
+            18.9,
+            343.5,
+            516.5,
+            403.6,
+            279,
+            96.1,
+            21,
+            4
+          ],
+          "mean_temp_c": 24.2
+        },
+        "provenance": {
+          "source": "NASA POWER 30-Year Agro-Climatology",
+          "url": "https://power.larc.nasa.gov/api/temporal/climatology/point",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "1991-2020 normal",
+          "license": "NASA Open Data Policy",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": []
+      },
+      "groundwater": {
+        "layer": "groundwater",
+        "status": "partial",
+        "summary": "Deccan Basalt Fractured Shallow Aquifer · regional aquifer metadata (no live well-telemetry client implemented)",
+        "value": {
+          "agency": "GSDA Maharashtra (NWDP Telemetry) / CGWB",
+          "aquifer": "Deccan Basalt Fractured Shallow Aquifer",
+          "nearest_station": null,
+          "distance_km": null,
+          "water_level_mbgl": null,
+          "telemetry_available": false,
+          "reason": "no_live_client_implemented"
+        },
+        "provenance": {
+          "source": "GSDA Maharashtra / CGWB Aquifer Registry",
+          "url": "https://nwdp.nwic.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "NDSAP India",
+          "confidence": "medium"
+        },
+        "warnings": [
+          "No live NWDP / India-WRIS station telemetry HTTP client is implemented; returning cited regional aquifer metadata without fabricating well depth."
+        ]
+      },
+      "minerals": {
+        "layer": "minerals",
+        "status": "ok",
+        "summary": "Western Ghats Deccan Trap Basalt · Deccan basalt construction aggregate, Minor plateau laterite",
+        "value": {
+          "district": "Pune",
+          "division": "Pune",
+          "belt": "Western Ghats Deccan Trap Basalt",
+          "minerals": [
+            "Deccan basalt construction aggregate",
+            "Minor plateau laterite"
+          ],
+          "major_deposits": [
+            "No major metallic ore belt; minor mineral basalt quarries in Mawal, Haveli, Khed"
+          ],
+          "notes": "Primary geology is Deccan Trap basalt with minor high-plateau lateritic cappings along Sahyadri crests.",
+          "citations": [
+            {
+              "authority": "Directorate of Geology & Mining (DGM), Government of Maharashtra",
+              "document": "Mineral Resources & District-Wise Geology of Maharashtra (Nagpur)",
+              "url": "https://mahadgm.gov.in/"
+            },
+            {
+              "authority": "Geological Survey of India (GSI)",
+              "document": "GSI Bhukosh — Maharashtra Mineral & Geological Quadrangle Maps",
+              "url": "https://bhukosh.gsi.gov.in/"
+            }
+          ]
+        },
+        "provenance": {
+          "source": "DGM Maharashtra, IBM Yearbook & GSI Bhukosh",
+          "url": "https://mahadgm.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "DGM/IBM Registry",
+          "license": "Government of Maharashtra Public Reference",
+          "confidence": "medium"
+        },
+        "warnings": []
+      },
+      "infra": {
+        "layer": "infra",
+        "status": "no_data",
+        "summary": "Overpass timed out; inspect ISRO Bhuvan 1:50K built-up WMS overlay",
+        "value": {
+          "summary": "Public infrastructure features unavailable from Overpass timeout; check Bhuvan WMS overlay.",
+          "counts": {
+            "highways": 0,
+            "railways": 0,
+            "hospitals": 0,
+            "substations": 0,
+            "industrial": 0
+          },
+          "bhuvan_class": "Inspect ISRO Bhuvan 1:50K WMS",
+          "features": [],
+          "ownership_disclaimer": "Public environmental, physical, and civic datasets only. Strictly excludes 7/12 land records, sale deeds, owner names, and PII."
+        },
+        "provenance": {
+          "source": "OpenStreetMap Overpass + ISRO Bhuvan LULC",
+          "url": "https://overpass-api.de/api/interpreter",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "ODbL 1.0",
+          "confidence": "low"
+        },
+        "warnings": [
+          "OSM Overpass mirrors timed out or rate-limited; try smaller radius or retry shortly."
+        ]
+      },
+      "forest": {
+        "layer": "forest",
+        "status": "partial",
+        "summary": "No OSM forest polygons in radius; inspect ISRO Bhuvan 1:50K LULC WMS overlay",
+        "value": {
+          "summary": "Inspect live ISRO Bhuvan 1:50K forest cover WMS layer (lulc:MH_LULC50K_1516).",
+          "protected_count": 0,
+          "wooded_count": 0,
+          "bhuvan_layer": "lulc:MH_LULC50K_1516",
+          "wms_url": "https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms",
+          "features": []
+        },
+        "provenance": {
+          "source": "ISRO Bhuvan 1:50K LULC + OpenStreetMap",
+          "url": "https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2015–16 WMS / Live OSM",
+          "license": "ISRO Bhuvan / ODbL 1.0",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": [
+          "OSM Overpass timed out; ISRO Bhuvan WMS overlay remains available on map."
+        ]
+      },
+      "soil": {
+        "layer": "soil",
+        "status": "ok",
+        "summary": "Medium Black / Deccan Clay-Loam (inferred) · clay 41.4%, pH 6.3, moisture 0.135 m³/m³",
+        "value": {
+          "inferred_class": "Medium Black / Deccan Clay-Loam (inferred)",
+          "texture_label": "Clay / Black-brown Sahyadri loam",
+          "clay_pct": 41.4,
+          "sand_pct": 31.5,
+          "silt_pct": 27.1,
+          "ph": 6.3,
+          "soc_g_kg": 31,
+          "moisture_m3_m3": 0.135,
+          "temp_0cm_c": 32.6,
+          "data_tier": "soilgrids_v2"
+        },
+        "provenance": {
+          "source": "ISRIC SoilGrids v2.0 (0–5 cm) + Open-Meteo Soil",
+          "url": "https://rest.isric.org/soilgrids/v2.0/properties/query",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T15:15",
+          "license": "CC BY 4.0",
+          "confidence": "low",
+          "stale": false
+        },
+        "warnings": [
+          "Maharashtra soil class (Regur/Lateritic/Loam) is inferred from 0–5 cm texture; SoilGrids does not directly classify regional soil series."
+        ]
+      },
+      "surface_water": {
+        "layer": "surface_water",
+        "status": "partial",
+        "summary": "Bhima, Mula-Mutha & Indrayani Basins · Overpass timed out",
+        "value": {
+          "summary": "Bhima, Mula-Mutha & Indrayani Basins (OSM waterbody query timed out)",
+          "counts": {
+            "rivers_streams": 0,
+            "dams_reservoirs": 0,
+            "lakes_wetlands": 0,
+            "canals": 0
+          },
+          "basin_note": "Bhima, Mula-Mutha & Indrayani Basins",
+          "features": []
+        },
+        "provenance": {
+          "source": "India-WRIS Basin Registry (OSM Overpass timed out)",
+          "url": "https://overpass-api.de/api/interpreter",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "ODbL 1.0",
+          "confidence": "low"
+        },
+        "warnings": [
+          "OSM Overpass timed out."
+        ]
+      },
+      "crops": {
+        "layer": "crops",
+        "status": "partial",
+        "summary": "Inferred Paddy (Rice), Sugarcane, Soybean (Western Ghat & Sub-Montane / Plain Transition)",
+        "value": {
+          "dominant_crops": [
+            "Paddy (Rice)",
+            "Sugarcane",
+            "Soybean",
+            "Vegetables"
+          ],
+          "kharif_suitable": [
+            "Paddy (Rice)",
+            "Soybean",
+            "Maize",
+            "Finger Millet"
+          ],
+          "rabi_suitable": [
+            "Wheat",
+            "Gram (Harbhara)",
+            "Onion & Vegetables"
+          ],
+          "season_summary": "Sub-montane / high-rainfall Kharif paddy-soybean system (91.1% monsoon share)",
+          "agro_climatic_zone": "Western Ghat & Sub-Montane / Plain Transition",
+          "mandi_status": "skipped_no_key",
+          "mandi_records": []
+        },
+        "provenance": {
+          "source": "Agro-Climatic Rule Inference (NASA POWER + Soil)",
+          "url": "https://data.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "GODL / Derived Open Rules",
+          "confidence": "medium"
+        },
+        "warnings": [
+          "Live Agmarknet mandi prices skipped: DATA_GOV_IN_API_KEY not set. Crop suitability is inferred."
+        ]
+      }
+    },
+    "markers": [],
+    "privacy_notice": "Public environmental, physical, and civic datasets only. Strictly excludes 7/12 land records, sale deeds, owner names, and PII.",
+    "is_snapshot": true,
+    "snapshot_captured_at": "2026-12-15"
+  },
+  "chandrapur": {
+    "place": {
+      "display_name": "Chandrapur, Chandrapur District, Nagpur Division, Maharashtra",
+      "short_name": "Chandrapur, Chandrapur District",
+      "district": "Chandrapur",
+      "division": "Nagpur",
+      "lat": 19.9615,
+      "lon": 79.2961,
+      "bbox": [
+        19.94353,
+        79.27699,
+        19.97947,
+        79.31521
+      ],
+      "source": "Static example snapshot captured 2026-12-15 via buildAreaProfile",
+      "confidence": "medium"
+    },
+    "district_summary": {
+      "district_id": "chandrapur",
+      "district_name": "Chandrapur",
+      "division": "Nagpur",
+      "resolution_method": "polygon"
+    },
+    "radius_km": 2,
+    "generated_at": "2026-12-15T09:50:14.598Z",
+    "duration_ms": 17165,
+    "terrain": {
+      "layer": "terrain",
+      "status": "ok",
+      "summary": "196 m elevation, 0.4° slope facing NW (relief 9 m)",
+      "value": {
+        "elevation_m": 196,
+        "slope_deg": 0.4,
+        "aspect_deg": 308.7,
+        "aspect_cardinal": "NW",
+        "relief_m": 9,
+        "stencil": [
+          {
+            "label": "center",
+            "lat": 19.9615,
+            "lon": 79.2961,
+            "elevation_m": 196
+          },
+          {
+            "label": "north",
+            "lat": 19.96599,
+            "lon": 79.2961,
+            "elevation_m": 191
+          },
+          {
+            "label": "south",
+            "lat": 19.95701,
+            "lon": 79.2961,
+            "elevation_m": 195
+          },
+          {
+            "label": "east",
+            "lat": 19.9615,
+            "lon": 79.30088,
+            "elevation_m": 192
+          },
+          {
+            "label": "west",
+            "lat": 19.9615,
+            "lon": 79.29132,
+            "elevation_m": 187
+          }
+        ]
+      },
+      "provenance": {
+        "source": "Open-Meteo Elevation (Copernicus DEM 90m)",
+        "url": "https://api.open-meteo.com/v1/elevation",
+        "kind": "snapshot",
+        "retrieved_at": "2026-12-15T09:50:14.598Z",
+        "as_of": "2024",
+        "license": "CC BY 4.0 / Copernicus DEM",
+        "confidence": "medium",
+        "stale": false
+      },
+      "warnings": []
+    },
+    "layers": {
+      "aqi": {
+        "layer": "aqi",
+        "status": "ok",
+        "summary": "EAQI 67 (Poor) · PM2.5 42.5 µg/m³, modeled",
+        "value": {
+          "eaqi": 67,
+          "pm2_5": 42.5,
+          "pm10": 49.9,
+          "no2": 11.1,
+          "o3": 134,
+          "status_label": "Poor",
+          "cpcb_station_note": "Zero-key CAMS modeled surface AQI."
+        },
+        "provenance": {
+          "source": "Open-Meteo Air Quality (CAMS)",
+          "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T14:30",
+          "license": "CC BY 4.0 / Copernicus CAMS",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": [
+          "No CPCB station verified within 25 km; value is CAMS modeled, not measured."
+        ]
+      },
+      "wind": {
+        "layer": "wind",
+        "status": "ok",
+        "summary": "10m wind 2.4 km/h (gusts 13 km/h, 347°), 30-yr mean 2.09 m/s",
+        "value": {
+          "speed_10m_kmh": 2.4,
+          "gusts_10m_kmh": 13,
+          "direction_deg": 347,
+          "speed_80m_kmh": 3.4,
+          "climatology_ann_ms": 2.09
+        },
+        "provenance": {
+          "source": "Open-Meteo Forecast + NASA POWER Climatology",
+          "url": "https://api.open-meteo.com/v1/forecast",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T15:15",
+          "license": "CC BY 4.0 / NASA Open Data",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": []
+      },
+      "rainfall": {
+        "layer": "rainfall",
+        "status": "ok",
+        "summary": "1199 mm/yr normal · 87.4% Jun–Sep monsoon share",
+        "value": {
+          "annual_mm": 1199,
+          "monsoon_mm": 1048.3,
+          "monsoon_pct": 87.4,
+          "monthly_mm": [
+            14.3,
+            8.5,
+            20.2,
+            14.1,
+            21.7,
+            198.6,
+            358.1,
+            294.2,
+            197.4,
+            58.6,
+            10.2,
+            3.1
+          ],
+          "mean_temp_c": 27.4
+        },
+        "provenance": {
+          "source": "NASA POWER 30-Year Agro-Climatology",
+          "url": "https://power.larc.nasa.gov/api/temporal/climatology/point",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "1991-2020 normal",
+          "license": "NASA Open Data Policy",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": []
+      },
+      "groundwater": {
+        "layer": "groundwater",
+        "status": "partial",
+        "summary": "Gondwana Sandstone, Vindhyan Limestone & Crystalline · regional aquifer metadata (no live well-telemetry client implemented)",
+        "value": {
+          "agency": "GSDA Maharashtra (NWDP Telemetry) / CGWB",
+          "aquifer": "Gondwana Sandstone, Vindhyan Limestone & Crystalline",
+          "nearest_station": null,
+          "distance_km": null,
+          "water_level_mbgl": null,
+          "telemetry_available": false,
+          "reason": "no_live_client_implemented"
+        },
+        "provenance": {
+          "source": "GSDA Maharashtra / CGWB Aquifer Registry",
+          "url": "https://nwdp.nwic.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "NDSAP India",
+          "confidence": "medium"
+        },
+        "warnings": [
+          "No live NWDP / India-WRIS station telemetry HTTP client is implemented; returning cited regional aquifer metadata without fabricating well depth."
+        ]
+      },
+      "minerals": {
+        "layer": "minerals",
+        "status": "ok",
+        "summary": "Eastern Vidarbha Gondwana & Vindhyan Belt · Coal, Limestone, Iron Ore",
+        "value": {
+          "district": "Chandrapur",
+          "division": "Nagpur",
+          "belt": "Eastern Vidarbha Gondwana & Vindhyan Belt",
+          "minerals": [
+            "Coal",
+            "Limestone",
+            "Iron Ore",
+            "Dolomite",
+            "Barytes",
+            "Fireclay & Fluorite"
+          ],
+          "major_deposits": [
+            "Ballarpur–Warora–Ghugus–Majri–Durgapur coalfields",
+            "Rajura–Gadchandur–Korpana cement-grade limestone",
+            "Lohara–Asola iron ore",
+            "Dongargaon fluorite"
+          ],
+          "notes": "Core Maharashtra power, cement, and metallurgical raw-material belt across Gondwana and Vindhyan formations.",
+          "citations": [
+            {
+              "authority": "Directorate of Geology & Mining (DGM), Government of Maharashtra",
+              "document": "Mineral Resources & District-Wise Geology of Maharashtra (Nagpur)",
+              "url": "https://mahadgm.gov.in/"
+            },
+            {
+              "authority": "Indian Bureau of Mines (IBM), Ministry of Mines",
+              "document": "Indian Minerals Yearbook — State Reviews: Maharashtra",
+              "url": "https://ibm.gov.in/"
+            },
+            {
+              "authority": "Geological Survey of India (GSI)",
+              "document": "GSI Bhukosh — Maharashtra Mineral & Geological Quadrangle Maps",
+              "url": "https://bhukosh.gsi.gov.in/"
+            }
+          ]
+        },
+        "provenance": {
+          "source": "DGM Maharashtra, IBM Yearbook & GSI Bhukosh",
+          "url": "https://mahadgm.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "DGM/IBM Registry",
+          "license": "Government of Maharashtra Public Reference",
+          "confidence": "medium"
+        },
+        "warnings": []
+      },
+      "infra": {
+        "layer": "infra",
+        "status": "no_data",
+        "summary": "Overpass timed out; inspect ISRO Bhuvan 1:50K built-up WMS overlay",
+        "value": {
+          "summary": "Public infrastructure features unavailable from Overpass timeout; check Bhuvan WMS overlay.",
+          "counts": {
+            "highways": 0,
+            "railways": 0,
+            "hospitals": 0,
+            "substations": 0,
+            "industrial": 0
+          },
+          "bhuvan_class": "Inspect ISRO Bhuvan 1:50K WMS",
+          "features": [],
+          "ownership_disclaimer": "Public environmental, physical, and civic datasets only. Strictly excludes 7/12 land records, sale deeds, owner names, and PII."
+        },
+        "provenance": {
+          "source": "OpenStreetMap Overpass + ISRO Bhuvan LULC",
+          "url": "https://overpass-api.de/api/interpreter",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "ODbL 1.0",
+          "confidence": "low"
+        },
+        "warnings": [
+          "OSM Overpass mirrors timed out or rate-limited; try smaller radius or retry shortly."
+        ]
+      },
+      "forest": {
+        "layer": "forest",
+        "status": "partial",
+        "summary": "No OSM forest polygons in radius; inspect ISRO Bhuvan 1:50K LULC WMS overlay",
+        "value": {
+          "summary": "Inspect live ISRO Bhuvan 1:50K forest cover WMS layer (lulc:MH_LULC50K_1516).",
+          "protected_count": 0,
+          "wooded_count": 0,
+          "bhuvan_layer": "lulc:MH_LULC50K_1516",
+          "wms_url": "https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms",
+          "features": []
+        },
+        "provenance": {
+          "source": "ISRO Bhuvan 1:50K LULC + OpenStreetMap",
+          "url": "https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2015–16 WMS / Live OSM",
+          "license": "ISRO Bhuvan / ODbL 1.0",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": [
+          "OSM Overpass timed out; ISRO Bhuvan WMS overlay remains available on map."
+        ]
+      },
+      "soil": {
+        "layer": "soil",
+        "status": "partial",
+        "summary": "Deep Black Cotton Soil (Regur / Vertisol) (district fallback) · live moisture 0.213 m³/m³",
+        "value": {
+          "inferred_class": "Deep Black Cotton Soil (Regur / Vertisol) (inferred)",
+          "texture_label": "Heavy montmorillonitic clay",
+          "clay_pct": 52,
+          "sand_pct": 20,
+          "silt_pct": 28,
+          "ph": 7.7,
+          "soc_g_kg": null,
+          "moisture_m3_m3": 0.213,
+          "temp_0cm_c": 32.1,
+          "data_tier": "district_fallback"
+        },
+        "provenance": {
+          "source": "NBSS&LUP District Soil Fallback + Open-Meteo Soil",
+          "url": "https://rest.isric.org/soilgrids/v2.0/properties/query",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T15:15",
+          "license": "CC BY 4.0 / Public Reference",
+          "confidence": "low"
+        },
+        "warnings": [
+          "SoilGrids v2.0 unavailable or rate-spaced; served NBSS&LUP district fallback table plus live Open-Meteo soil moisture."
+        ]
+      },
+      "surface_water": {
+        "layer": "surface_water",
+        "status": "partial",
+        "summary": "Wardha, Irai & Wainganga Basins · Overpass timed out",
+        "value": {
+          "summary": "Wardha, Irai & Wainganga Basins (OSM waterbody query timed out)",
+          "counts": {
+            "rivers_streams": 0,
+            "dams_reservoirs": 0,
+            "lakes_wetlands": 0,
+            "canals": 0
+          },
+          "basin_note": "Wardha, Irai & Wainganga Basins",
+          "features": []
+        },
+        "provenance": {
+          "source": "India-WRIS Basin Registry (OSM Overpass timed out)",
+          "url": "https://overpass-api.de/api/interpreter",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "ODbL 1.0",
+          "confidence": "low"
+        },
+        "warnings": [
+          "OSM Overpass timed out."
+        ]
+      },
+      "crops": {
+        "layer": "crops",
+        "status": "partial",
+        "summary": "Inferred Cotton, Soybean, Tur (Pigeon Pea) (Eastern Vidarbha High Rainfall Zone)",
+        "value": {
+          "dominant_crops": [
+            "Cotton",
+            "Soybean",
+            "Tur (Pigeon Pea)",
+            "Paddy (East Vidarbha)"
+          ],
+          "kharif_suitable": [
+            "Cotton",
+            "Soybean",
+            "Tur",
+            "Jowar"
+          ],
+          "rabi_suitable": [
+            "Gram (Chana)",
+            "Wheat",
+            "Linseed"
+          ],
+          "season_summary": "Vidarbha black-soil cotton/soybean & pulse system (87.4% monsoon share)",
+          "agro_climatic_zone": "Eastern Vidarbha High Rainfall Zone",
+          "mandi_status": "skipped_no_key",
+          "mandi_records": []
+        },
+        "provenance": {
+          "source": "Agro-Climatic Rule Inference (NASA POWER + Soil)",
+          "url": "https://data.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "GODL / Derived Open Rules",
+          "confidence": "medium"
+        },
+        "warnings": [
+          "Live Agmarknet mandi prices skipped: DATA_GOV_IN_API_KEY not set. Crop suitability is inferred."
+        ]
+      }
+    },
+    "markers": [],
+    "privacy_notice": "Public environmental, physical, and civic datasets only. Strictly excludes 7/12 land records, sale deeds, owner names, and PII.",
+    "is_snapshot": true,
+    "snapshot_captured_at": "2026-12-15"
+  },
+  "ratnagiri": {
+    "place": {
+      "display_name": "Ratnagiri, Ratnagiri District, Konkan Division, Maharashtra",
+      "short_name": "Ratnagiri, Ratnagiri District",
+      "district": "Ratnagiri",
+      "division": "Konkan",
+      "lat": 16.9902,
+      "lon": 73.312,
+      "bbox": [
+        16.97223,
+        73.29321,
+        17.00817,
+        73.33079
+      ],
+      "source": "Static example snapshot captured 2026-12-15 via buildAreaProfile",
+      "confidence": "medium"
+    },
+    "district_summary": {
+      "district_id": "ratnagiri",
+      "district_name": "Ratnagiri",
+      "division": "Konkan",
+      "resolution_method": "polygon"
+    },
+    "radius_km": 2,
+    "generated_at": "2026-12-15T09:50:14.598Z",
+    "duration_ms": 17446,
+    "terrain": {
+      "layer": "terrain",
+      "status": "ok",
+      "summary": "74 m elevation, 0.7° slope facing W (relief 12 m)",
+      "value": {
+        "elevation_m": 74,
+        "slope_deg": 0.7,
+        "aspect_deg": 265.2,
+        "aspect_cardinal": "W",
+        "relief_m": 12,
+        "stencil": [
+          {
+            "label": "center",
+            "lat": 16.9902,
+            "lon": 73.312,
+            "elevation_m": 74
+          },
+          {
+            "label": "north",
+            "lat": 16.99469,
+            "lon": 73.312,
+            "elevation_m": 73
+          },
+          {
+            "label": "south",
+            "lat": 16.98571,
+            "lon": 73.312,
+            "elevation_m": 72
+          },
+          {
+            "label": "east",
+            "lat": 16.9902,
+            "lon": 73.3167,
+            "elevation_m": 80
+          },
+          {
+            "label": "west",
+            "lat": 16.9902,
+            "lon": 73.3073,
+            "elevation_m": 68
+          }
+        ]
+      },
+      "provenance": {
+        "source": "Open-Meteo Elevation (Copernicus DEM 90m)",
+        "url": "https://api.open-meteo.com/v1/elevation",
+        "kind": "snapshot",
+        "retrieved_at": "2026-12-15T09:50:14.598Z",
+        "as_of": "2024",
+        "license": "CC BY 4.0 / Copernicus DEM",
+        "confidence": "medium",
+        "stale": false
+      },
+      "warnings": []
+    },
+    "layers": {
+      "aqi": {
+        "layer": "aqi",
+        "status": "ok",
+        "summary": "EAQI 111 (Extremely poor) · PM2.5 35.2 µg/m³, modeled",
+        "value": {
+          "eaqi": 111,
+          "pm2_5": 35.2,
+          "pm10": 37.8,
+          "no2": 1.9,
+          "o3": 191,
+          "status_label": "Extremely poor",
+          "cpcb_station_note": "Zero-key CAMS modeled surface AQI."
+        },
+        "provenance": {
+          "source": "Open-Meteo Air Quality (CAMS)",
+          "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T14:30",
+          "license": "CC BY 4.0 / Copernicus CAMS",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": [
+          "No CPCB station verified within 25 km; value is CAMS modeled, not measured."
+        ]
+      },
+      "wind": {
+        "layer": "wind",
+        "status": "ok",
+        "summary": "10m wind 14.5 km/h (gusts 31.3 km/h, 290°), 30-yr mean 4.12 m/s",
+        "value": {
+          "speed_10m_kmh": 14.5,
+          "gusts_10m_kmh": 31.3,
+          "direction_deg": 290,
+          "speed_80m_kmh": 18.4,
+          "climatology_ann_ms": 4.12
+        },
+        "provenance": {
+          "source": "Open-Meteo Forecast + NASA POWER Climatology",
+          "url": "https://api.open-meteo.com/v1/forecast",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T15:15",
+          "license": "CC BY 4.0 / NASA Open Data",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": []
+      },
+      "rainfall": {
+        "layer": "rainfall",
+        "status": "ok",
+        "summary": "2163.2 mm/yr normal · 89.7% Jun–Sep monsoon share",
+        "value": {
+          "annual_mm": 2163.2,
+          "monsoon_mm": 1941.4,
+          "monsoon_pct": 89.7,
+          "monthly_mm": [
+            0.6,
+            0.8,
+            4.3,
+            5.7,
+            63.2,
+            538.8,
+            651.6,
+            459.1,
+            291.9,
+            124,
+            20.4,
+            2.8
+          ],
+          "mean_temp_c": 27.5
+        },
+        "provenance": {
+          "source": "NASA POWER 30-Year Agro-Climatology",
+          "url": "https://power.larc.nasa.gov/api/temporal/climatology/point",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "1991-2020 normal",
+          "license": "NASA Open Data Policy",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": []
+      },
+      "groundwater": {
+        "layer": "groundwater",
+        "status": "partial",
+        "summary": "Lateritic Plateau & Weathered Basalt · regional aquifer metadata (no live well-telemetry client implemented)",
+        "value": {
+          "agency": "GSDA Maharashtra (NWDP Telemetry) / CGWB",
+          "aquifer": "Lateritic Plateau & Weathered Basalt",
+          "nearest_station": null,
+          "distance_km": null,
+          "water_level_mbgl": null,
+          "telemetry_available": false,
+          "reason": "no_live_client_implemented"
+        },
+        "provenance": {
+          "source": "GSDA Maharashtra / CGWB Aquifer Registry",
+          "url": "https://nwdp.nwic.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "NDSAP India",
+          "confidence": "medium"
+        },
+        "warnings": [
+          "No live NWDP / India-WRIS station telemetry HTTP client is implemented; returning cited regional aquifer metadata without fabricating well depth."
+        ]
+      },
+      "minerals": {
+        "layer": "minerals",
+        "status": "ok",
+        "summary": "Konkan Lateritic Coastal Belt · Bauxite, Silica Sand (Foundry & Glass grade), Ilmenite (coastal heavy mineral sands)",
+        "value": {
+          "district": "Ratnagiri",
+          "division": "Konkan",
+          "belt": "Konkan Lateritic Coastal Belt",
+          "minerals": [
+            "Bauxite",
+            "Silica Sand (Foundry & Glass grade)",
+            "Ilmenite (coastal heavy mineral sands)",
+            "Laterite"
+          ],
+          "major_deposits": [
+            "Dapoli",
+            "Mandangad",
+            "Guhagar",
+            "Rajapur–Vijaydurg coastal plateaus",
+            "Jaigad–Malvan beach sands"
+          ],
+          "notes": "High-rainfall Konkan laterite cappings rich in bauxite alongside coastal silica sand and ilmenite occurrences.",
+          "citations": [
+            {
+              "authority": "Directorate of Geology & Mining (DGM), Government of Maharashtra",
+              "document": "Mineral Resources & District-Wise Geology of Maharashtra (Nagpur)",
+              "url": "https://mahadgm.gov.in/"
+            },
+            {
+              "authority": "Indian Bureau of Mines (IBM), Ministry of Mines",
+              "document": "Indian Minerals Yearbook — State Reviews: Maharashtra",
+              "url": "https://ibm.gov.in/"
+            },
+            {
+              "authority": "Geological Survey of India (GSI)",
+              "document": "GSI Bhukosh — Maharashtra Mineral & Geological Quadrangle Maps",
+              "url": "https://bhukosh.gsi.gov.in/"
+            }
+          ]
+        },
+        "provenance": {
+          "source": "DGM Maharashtra, IBM Yearbook & GSI Bhukosh",
+          "url": "https://mahadgm.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "DGM/IBM Registry",
+          "license": "Government of Maharashtra Public Reference",
+          "confidence": "medium"
+        },
+        "warnings": []
+      },
+      "infra": {
+        "layer": "infra",
+        "status": "no_data",
+        "summary": "Overpass timed out; inspect ISRO Bhuvan 1:50K built-up WMS overlay",
+        "value": {
+          "summary": "Public infrastructure features unavailable from Overpass timeout; check Bhuvan WMS overlay.",
+          "counts": {
+            "highways": 0,
+            "railways": 0,
+            "hospitals": 0,
+            "substations": 0,
+            "industrial": 0
+          },
+          "bhuvan_class": "Inspect ISRO Bhuvan 1:50K WMS",
+          "features": [],
+          "ownership_disclaimer": "Public environmental, physical, and civic datasets only. Strictly excludes 7/12 land records, sale deeds, owner names, and PII."
+        },
+        "provenance": {
+          "source": "OpenStreetMap Overpass + ISRO Bhuvan LULC",
+          "url": "https://overpass-api.de/api/interpreter",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "ODbL 1.0",
+          "confidence": "low"
+        },
+        "warnings": [
+          "OSM Overpass mirrors timed out or rate-limited; try smaller radius or retry shortly."
+        ]
+      },
+      "forest": {
+        "layer": "forest",
+        "status": "partial",
+        "summary": "No OSM forest polygons in radius; inspect ISRO Bhuvan 1:50K LULC WMS overlay",
+        "value": {
+          "summary": "Inspect live ISRO Bhuvan 1:50K forest cover WMS layer (lulc:MH_LULC50K_1516).",
+          "protected_count": 0,
+          "wooded_count": 0,
+          "bhuvan_layer": "lulc:MH_LULC50K_1516",
+          "wms_url": "https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms",
+          "features": []
+        },
+        "provenance": {
+          "source": "ISRO Bhuvan 1:50K LULC + OpenStreetMap",
+          "url": "https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2015–16 WMS / Live OSM",
+          "license": "ISRO Bhuvan / ODbL 1.0",
+          "confidence": "medium",
+          "stale": false
+        },
+        "warnings": [
+          "OSM Overpass timed out; ISRO Bhuvan WMS overlay remains available on map."
+        ]
+      },
+      "soil": {
+        "layer": "soil",
+        "status": "partial",
+        "summary": "Lateritic Soil (Coastal Konkan) (district fallback) · live moisture 0.129 m³/m³",
+        "value": {
+          "inferred_class": "Lateritic Soil (Coastal Konkan) (inferred)",
+          "texture_label": "Reddish-brown Konkan lateritic loam",
+          "clay_pct": 36,
+          "sand_pct": 42,
+          "silt_pct": 22,
+          "ph": 5.6,
+          "soc_g_kg": null,
+          "moisture_m3_m3": 0.129,
+          "temp_0cm_c": 33.6,
+          "data_tier": "district_fallback"
+        },
+        "provenance": {
+          "source": "NBSS&LUP District Soil Fallback + Open-Meteo Soil",
+          "url": "https://rest.isric.org/soilgrids/v2.0/properties/query",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": "2026-12-15T15:15",
+          "license": "CC BY 4.0 / Public Reference",
+          "confidence": "low"
+        },
+        "warnings": [
+          "SoilGrids v2.0 unavailable or rate-spaced; served NBSS&LUP district fallback table plus live Open-Meteo soil moisture."
+        ]
+      },
+      "surface_water": {
+        "layer": "surface_water",
+        "status": "partial",
+        "summary": "Shastri, Vashishti & Kajali Basins · Overpass timed out",
+        "value": {
+          "summary": "Shastri, Vashishti & Kajali Basins (OSM waterbody query timed out)",
+          "counts": {
+            "rivers_streams": 0,
+            "dams_reservoirs": 0,
+            "lakes_wetlands": 0,
+            "canals": 0
+          },
+          "basin_note": "Shastri, Vashishti & Kajali Basins",
+          "features": []
+        },
+        "provenance": {
+          "source": "India-WRIS Basin Registry (OSM Overpass timed out)",
+          "url": "https://overpass-api.de/api/interpreter",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "ODbL 1.0",
+          "confidence": "low"
+        },
+        "warnings": [
+          "OSM Overpass timed out."
+        ]
+      },
+      "crops": {
+        "layer": "crops",
+        "status": "partial",
+        "summary": "Inferred Alphonso Mango & Horticulture, Cashew, Coconut (South Konkan Coastal Zone)",
+        "value": {
+          "dominant_crops": [
+            "Alphonso Mango & Horticulture",
+            "Cashew",
+            "Coconut",
+            "Kharif Paddy"
+          ],
+          "kharif_suitable": [
+            "Paddy (Rice)",
+            "Finger Millet (Nachni)",
+            "Kokum"
+          ],
+          "rabi_suitable": [
+            "Horse Gram (Kulith)",
+            "Cowpea (Chavli)",
+            "Irrigated Vegetables"
+          ],
+          "season_summary": "High-rainfall coastal/ghat horticulture & paddy system (89.7% Jun–Sep monsoon share)",
+          "agro_climatic_zone": "South Konkan Coastal Zone",
+          "mandi_status": "skipped_no_key",
+          "mandi_records": []
+        },
+        "provenance": {
+          "source": "Agro-Climatic Rule Inference (NASA POWER + Soil)",
+          "url": "https://data.gov.in/",
+          "kind": "snapshot",
+          "retrieved_at": "2026-12-15T09:50:14.598Z",
+          "as_of": null,
+          "license": "GODL / Derived Open Rules",
+          "confidence": "medium"
+        },
+        "warnings": [
+          "Live Agmarknet mandi prices skipped: DATA_GOV_IN_API_KEY not set. Crop suitability is inferred."
+        ]
+      }
+    },
+    "markers": [],
+    "privacy_notice": "Public environmental, physical, and civic datasets only. Strictly excludes 7/12 land records, sale deeds, owner names, and PII.",
+    "is_snapshot": true,
+    "snapshot_captured_at": "2026-12-15"
+  }
+}

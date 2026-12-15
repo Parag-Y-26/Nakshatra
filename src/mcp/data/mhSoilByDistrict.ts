@@ -1,4 +1,13 @@
+export type SoilClassId =
+  | 'konkan_lateritic'
+  | 'north_konkan_coastal'
+  | 'sahyadri_loam'
+  | 'deep_black_vertisol'
+  | 'medium_black_regur'
+  | 'eastern_red_yellow';
+
 export interface DistrictSoilFallback {
+  id: SoilClassId;
   inferred_class: string;
   texture_label: string;
   typical_ph: number;
@@ -9,6 +18,7 @@ export interface DistrictSoilFallback {
 }
 
 const KONKAN_LATERITIC: DistrictSoilFallback = {
+  id: 'konkan_lateritic',
   inferred_class: 'Lateritic Soil (Coastal Konkan)',
   texture_label: 'Reddish-brown Konkan lateritic loam',
   typical_ph: 5.6,
@@ -19,6 +29,7 @@ const KONKAN_LATERITIC: DistrictSoilFallback = {
 };
 
 const NORTH_KONKAN_COASTAL: DistrictSoilFallback = {
+  id: 'north_konkan_coastal',
   inferred_class: 'Coastal Alluvial & Coarse Shallow Reddish-Brown',
   texture_label: 'Medium coastal sandy-clay loam',
   typical_ph: 6.4,
@@ -29,6 +40,7 @@ const NORTH_KONKAN_COASTAL: DistrictSoilFallback = {
 };
 
 const SAHYADRI_LOAM: DistrictSoilFallback = {
+  id: 'sahyadri_loam',
   inferred_class: 'Reddish-Brown Hill / Medium Black Transition',
   texture_label: 'Clay / Black-brown Sahyadri loam',
   typical_ph: 6.5,
@@ -39,6 +51,7 @@ const SAHYADRI_LOAM: DistrictSoilFallback = {
 };
 
 const DEEP_BLACK_VERTISOL: DistrictSoilFallback = {
+  id: 'deep_black_vertisol',
   inferred_class: 'Deep Black Cotton Soil (Regur / Vertisol)',
   texture_label: 'Heavy montmorillonitic clay',
   typical_ph: 7.7,
@@ -49,6 +62,7 @@ const DEEP_BLACK_VERTISOL: DistrictSoilFallback = {
 };
 
 const MEDIUM_BLACK_REGUR: DistrictSoilFallback = {
+  id: 'medium_black_regur',
   inferred_class: 'Medium Black Soil (Regur / Inceptisol-Vertisol)',
   texture_label: 'Clay loam to silty clay',
   typical_ph: 7.5,
@@ -59,6 +73,7 @@ const MEDIUM_BLACK_REGUR: DistrictSoilFallback = {
 };
 
 const EASTERN_RED_YELLOW: DistrictSoilFallback = {
+  id: 'eastern_red_yellow',
   inferred_class: 'Yellowish-Brown & Red Mixed Alluvial / Vertisol',
   texture_label: 'Sandy clay loam to deep valley clay',
   typical_ph: 6.6,

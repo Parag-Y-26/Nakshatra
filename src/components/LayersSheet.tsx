@@ -1,6 +1,11 @@
 import { Crosshair, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import { useRef } from 'react';
-import type { AreaProfile, GeoJsonInspection, LayerId } from '../types/geo';
+import type {
+  AreaProfile,
+  GeoJsonInspection,
+  LayerId,
+  WmsOverlayCapability,
+} from '../types/geo';
 import {
   EXTRA_OVERLAYS,
   LAYER_OVERLAY_SPECS,
@@ -13,6 +18,7 @@ interface LayersSheetProps {
   profile: AreaProfile;
   baseMap: BaseMapId;
   activeExtraOverlays: Record<ExtraOverlayId, boolean>;
+  wmsCapabilities: Record<string, WmsOverlayCapability>;
   overlayOpacity: number;
   enabledLayers: Record<LayerId, boolean>;
   focusedLayer: LayerId | null;
@@ -45,6 +51,7 @@ export function LayersSheet({
   profile,
   baseMap,
   activeExtraOverlays,
+  wmsCapabilities,
   overlayOpacity,
   enabledLayers,
   focusedLayer,
@@ -154,29 +161,47 @@ export function LayersSheet({
           </div>
 
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-            {EXTRA_OVERLAYS.map((ov) => (
-              <label
-                key={ov.id}
-                className="flex cursor-pointer items-center justify-between gap-2 rounded-[8px] bg-white px-2.5 py-1.5"
-              >
-                <span className="min-w-0">
-                  <span className="block truncate text-[11.5px] font-medium text-[#141619]">
-                    {ov.label}
+            {EXTRA_OVERLAYS.map((ov) => {
+              const cap = ov.protocol === 'OGC WMS' ? wmsCapabilities[ov.id] : undefined;
+              const isUnavailable = Boolean(cap && !cap.available);
+              return (
+                <label
+                  key={ov.id}
+                  data-testid={`extra-overlay-${ov.id}`}
+                  className={`flex items-center justify-between gap-2 rounded-[8px] bg-white px-2.5 py-1.5 ${
+                    isUnavailable ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
+                  }`}
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-[11.5px] font-medium text-[#141619]">
+                      {ov.label}
+                    </span>
+                    <span className="block truncate text-[10px] text-[#6c7380]">
+                      {ov.agency} · {ov.protocol}
+                      {cap?.available && cap.srs ? ` (${cap.srs})` : ''}
+                    </span>
+                    {isUnavailable && (
+                      <span
+                        data-testid={`wms-unavailable-${ov.id}`}
+                        className="mt-0.5 block truncate text-[10px] font-medium text-[#b91c1c]"
+                        title={cap?.error ?? 'WMS GetCapabilities check failed'}
+                      >
+                        Unavailable: {cap?.error ?? 'WMS layer unreachable'}
+                      </span>
+                    )}
                   </span>
-                  <span className="block truncate text-[10px] text-[#6c7380]">
-                    {ov.agency} · {ov.protocol}
+                  <span className="apple-switch shrink-0">
+                    <input
+                      type="checkbox"
+                      disabled={isUnavailable}
+                      checked={!isUnavailable && Boolean(activeExtraOverlays[ov.id])}
+                      onChange={(e) => onToggleExtraOverlay(ov.id, e.target.checked)}
+                    />
+                    <span className="apple-slider" />
                   </span>
-                </span>
-                <span className="apple-switch shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(activeExtraOverlays[ov.id])}
-                    onChange={(e) => onToggleExtraOverlay(ov.id, e.target.checked)}
-                  />
-                  <span className="apple-slider" />
-                </span>
-              </label>
-            ))}
+                </label>
+              );
+            })}
           </div>
         </div>
 
@@ -238,8 +263,14 @@ export function LayersSheet({
                     className="h-7 w-full rounded-[6px] border border-[rgba(20,22,25,0.14)] bg-[#f2f2ee] px-2 text-[11px] text-[#141619]"
                   >
                     {spec.apiOptions.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label}
+                      <option
+                        key={opt.id}
+                        value={opt.id}
+                        disabled={opt.status === 'unimplemented'}
+                      >
+                        {opt.status === 'unimplemented'
+                          ? `${opt.label} (unimplemented)`
+                          : opt.label}
                       </option>
                     ))}
                   </select>

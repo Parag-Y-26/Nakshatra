@@ -6,6 +6,7 @@ export interface LayerApiOption {
   endpoint: string;
   keyRequired?: boolean;
   keyEnv?: string;
+  status?: 'available' | 'unimplemented';
   note: string;
 }
 
@@ -95,14 +96,14 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'AQI',
     color: '#dc2626',
     mcpTool: 'get_mh_aqi',
-    overlayType: 'Full-area wind-advected EAQI color heatmap + iso-contours',
+    overlayType: 'Modeled CAMS EAQI heatmap (~45 km grid) + iso-contours',
     defaultApiId: 'open_meteo_cams',
     apiOptions: [
       {
         id: 'open_meteo_cams',
         label: 'Open-Meteo Air Quality (CAMS)',
         endpoint: 'https://air-quality-api.open-meteo.com/v1/air-quality',
-        note: 'Zero-key modeled PM2.5, PM10, NO2, O3, and EAQI.',
+        note: 'Zero-key modeled PM2.5, PM10, NO2, O3, and EAQI (~0.4° / ~45 km CAMS grid).',
       },
       {
         id: 'cpcb_data_gov',
@@ -110,7 +111,8 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
         endpoint: 'https://api.data.gov.in/resource/',
         keyRequired: true,
         keyEnv: 'DATA_GOV_IN_API_KEY',
-        note: 'Measured CPCB station feed when DATA_GOV_IN_API_KEY is configured; falls back to CAMS.',
+        status: 'unimplemented',
+        note: 'Not yet implemented; returns explicit provider_unavailable error if requested via MCP.',
       },
     ],
   },
@@ -119,14 +121,14 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Wind',
     color: '#0284c7',
     mcpTool: 'get_mh_wind',
-    overlayType: 'Live animated gust streamlines + directional wind barbs',
+    overlayType: 'Open-Meteo 10m wind streamlines + Beaufort barbs (km/h)',
     defaultApiId: 'open_meteo_nasa',
     apiOptions: [
       {
         id: 'open_meteo_nasa',
         label: 'Open-Meteo Forecast + NASA POWER',
         endpoint: 'https://api.open-meteo.com/v1/forecast',
-        note: 'Zero-key live 10m/80m wind + 30-year climatology.',
+        note: 'Zero-key live 10m/80m wind + 30-year climatology (all in km/h).',
       },
     ],
   },
@@ -135,7 +137,7 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Rainfall',
     color: '#2563eb',
     mcpTool: 'get_mh_rainfall',
-    overlayType: 'Regional orographic precipitation wash + isohyet contours',
+    overlayType: 'IMD 1971–2020 (50-yr) district LPA (IDW) + separate live mm/h',
     defaultApiId: 'nasa_power',
     apiOptions: [
       {
@@ -146,11 +148,12 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
       },
       {
         id: 'imd_warnings',
-        label: 'IMD District Forecast (Whitelisted IP)',
+        label: 'IMD District Forecast',
         endpoint: 'https://mausam.imd.gov.in/',
         keyRequired: true,
         keyEnv: 'IMD_ENABLED',
-        note: 'Requires IMD_ENABLED=true on a whitelisted IP; falls back to NASA POWER.',
+        status: 'unimplemented',
+        note: 'Not yet implemented; returns explicit provider_unavailable error if requested via MCP.',
       },
     ],
   },
@@ -159,14 +162,14 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Groundwater',
     color: '#0d9488',
     mcpTool: 'get_mh_groundwater',
-    overlayType: 'Continuous aquifer potential contours + fracture field',
+    overlayType: 'CGWB/GSDA 36-district aquifer classification (no live telemetry)',
     defaultApiId: 'gsda_nwdp',
     apiOptions: [
       {
         id: 'gsda_nwdp',
         label: 'GSDA Maharashtra / CGWB Aquifer Registry',
         endpoint: 'https://nwdp.nwic.gov.in/',
-        note: 'Aquifer classification + best-effort NWDP telemetry status.',
+        note: 'Regional aquifer classification only (no live well telemetry client implemented).',
       },
     ],
   },
@@ -175,7 +178,7 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Minerals',
     color: '#b45309',
     mcpTool: 'get_mh_minerals',
-    overlayType: 'Strike-aligned geological strata + survey lithology hachures',
+    overlayType: 'DGM/IBM/GSI cited mineral deposit sites & district reference belts',
     defaultApiId: 'dgm_ibm_gsi',
     apiOptions: [
       {
@@ -191,7 +194,7 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Infra (public)',
     color: '#4f46e5',
     mcpTool: 'get_mh_infra',
-    overlayType: 'Curved civic proximity corridors + categorized pins',
+    overlayType: 'OSM mapped highways, rail, hospitals & substations (out geom)',
     defaultApiId: 'osm_overpass',
     apiOptions: [
       {
@@ -207,14 +210,14 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Forest',
     color: '#15803d',
     mcpTool: 'get_mh_forest',
-    overlayType: 'Feathered canopy-density field + sanctuary markers',
+    overlayType: 'OSM forest/park polygons + ISRO Bhuvan 1:50K LULC WMS + reserve points',
     defaultApiId: 'bhuvan_osm_forest',
     apiOptions: [
       {
         id: 'bhuvan_osm_forest',
         label: 'ISRO Bhuvan 1:50K LULC + OSM Overpass',
         endpoint: 'https://bhuvan-vec2.nrsc.gov.in/bhuvan/lulc/wms',
-        note: 'Official Bhuvan forest cover WMS paired with OSM sanctuaries/woods.',
+        note: 'Verified Bhuvan LULC WMS paired with OSM mapped forest/park polygons.',
       },
     ],
   },
@@ -223,14 +226,14 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Soil type',
     color: '#854d0e',
     mcpTool: 'get_mh_soil',
-    overlayType: 'Hexagonal pedological choropleth (clay, pH & moisture)',
+    overlayType: 'NBSS&LUP 36-district soil taxonomy hexes + optional live 0–1 cm moisture',
     defaultApiId: 'soilgrids_open_meteo',
     apiOptions: [
       {
         id: 'soilgrids_open_meteo',
         label: 'ISRIC SoilGrids v2.0 + Open-Meteo Soil',
         endpoint: 'https://rest.isric.org/soilgrids/v2.0/properties/query',
-        note: '0–5 cm texture/pH/SOC with automatic 36-district fallback + live moisture.',
+        note: '0–5 cm texture/pH/SOC with automatic 36-district fallback + separate live moisture toggle.',
       },
       {
         id: 'nbss_district',
@@ -245,7 +248,7 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Surface water',
     color: '#0369a1',
     mcpTool: 'get_mh_surface_water',
-    overlayType: 'Watershed drainage corridors + animated water ripples',
+    overlayType: 'OSM mapped waterways (out geom) + WRD major rivers & reservoirs',
     defaultApiId: 'osm_wris',
     apiOptions: [
       {
@@ -261,7 +264,7 @@ export const LAYER_OVERLAY_SPECS: Record<LayerId, LayerOverlaySpec> = {
     label: 'Crops',
     color: '#65a30d',
     mcpTool: 'get_mh_crops',
-    overlayType: 'Agro-climatic crop suitability mosaic + terrace bands',
+    overlayType: 'Heuristic agro-climatic suitability index (IMD + NBSS&LUP + rivers)',
     defaultApiId: 'agro_rules_agmarknet',
     apiOptions: [
       {

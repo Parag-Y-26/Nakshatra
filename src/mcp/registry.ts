@@ -9,7 +9,8 @@ import {
   probeAllProviders,
   queryDataGovIn,
 } from './clients';
-import { generateScultaPipeScript } from './terrain3d';
+import { resolveDistrict } from './geo';
+import { generateOpenScadTerrainExport } from './terrain3d';
 import {
   buildAqiLayer,
   buildAreaProfile,
@@ -25,7 +26,8 @@ import {
   buildWindLayer,
   resolvePlace,
 } from './layers';
-import { generateStandaloneMapHtml, inspectGeoJsonPayload } from './mapBuilder';
+import { inspectGeoJsonPayload } from './mapBuilder';
+import { generateStandaloneMapHtml } from './standaloneMapHtml';
 
 const PLACE_SCHEMA = {
   place_or_coords: {
@@ -41,6 +43,10 @@ const PLACE_SCHEMA = {
     type: 'boolean',
     description: 'Return expanded feature arrays instead of compact LLM summary (default false).',
     default: false,
+  },
+  provider: {
+    type: 'string',
+    description: 'Optional provider override id for supported layers.',
   },
 };
 
@@ -180,7 +186,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'get_terrain_3d_model',
     description:
-      'Fetches a 10x10 Copernicus DEM 90m elevation grid around any Maharashtra location and returns relief metrics plus a watertight Sculta-Pipe 3D solid terrain modeling script.',
+      'Samples a high-resolution AWS Mapzen Terrarium DEM elevation grid (default 96x96, up to 192x192, <= ~30m ground resolution) around any Maharashtra location and returns real relief statistics plus an executable OpenSCAD (.scad + .dat) solid terrain export.',
     phase: 2,
     inputSchema: {
       type: 'object',
@@ -191,6 +197,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: 'Half-width of the 3D terrain block in km (default 4, range 0.5–15).',
           default: 4,
         },
+        grid_size: {
+          type: 'number',
+          description: 'Output DEM grid samples per side (default 96, range 16–192).',
+          default: 96,
+        },
         exaggeration: {
           type: 'number',
           description: 'Vertical elevation exaggeration multiplier (default 2.4, range 1–5).',
@@ -199,6 +210,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       },
       required: ['place_or_coords'],
     },
+  },
+  {
+    name: 'probe_providers',
+    description:
+      'Probes upstream Maharashtra geospatial API providers and reports reachability, latency, and configuration status.',
+    phase: 1,
+    inputSchema: { type: 'object', properties: {} },
   },
 ];
 
@@ -228,13 +246,33 @@ export async function executeMcpTool(
 
     case 'get_mh_aqi': {
       const { place } = await resolvePlace(placeOrCoords, radiusKm);
-      const aqiRes = await buildAqiLayer(place);
-      if (args.provider === 'cpcb_data_gov' && !process.env.DATA_GOV_IN_API_KEY) {
-        aqiRes.warnings = [
-          'CPCB station API selected, but DATA_GOV_IN_API_KEY is unset; fell back to Open-Meteo CAMS modeled AQI.',
-          ...aqiRes.warnings.filter((w) => !w.includes('DATA_GOV_IN_API_KEY')),
-        ];
+      if (args.provider === 'cpcb_data_gov') {
+        const now = new Date().toISOString();
+        return {
+          place,
+          error: 'provider_unavailable',
+          provider_unavailable: true,
+          requested_provider: 'cpcb_data_gov',
+          message: 'CPCB station provider (cpcb_data_gov) is not implemented.',
+          result: {
+            layer: 'aqi',
+            status: 'error',
+            value: null,
+            summary: 'Provider cpcb_data_gov is unavailable (not implemented).',
+            provenance: {
+              source: 'CPCB Stations (data.gov.in)',
+              url: 'https://api.data.gov.in/resource/',
+              kind: 'measured',
+              retrieved_at: now,
+              as_of: now,
+              license: 'Government Open Data License — India (GODL)',
+              confidence: 'low',
+            },
+            warnings: ['provider_unavailable: cpcb_data_gov client is not implemented.'],
+          },
+        };
       }
+      const aqiRes = await buildAqiLayer(place);
       return { place, result: aqiRes };
     }
 
@@ -255,13 +293,35 @@ export async function executeMcpTool(
 
     case 'get_mh_rainfall': {
       const { place } = await resolvePlace(placeOrCoords, radiusKm);
-      const nasa = await fetchNasaPowerClimatology(place.lat, place.lon).catch(() => null);
-      const rainRes = buildRainfallLayer(nasa);
-      if (args.provider === 'imd_warnings' && process.env.IMD_ENABLED !== 'true') {
-        rainRes.warnings = [
-          'IMD district forecast selected, but IMD_ENABLED is false (requires whitelisted IP); showing NASA POWER 30-year climatology.',
-        ];
+      if (args.provider === 'imd_warnings') {
+        const now = new Date().toISOString();
+        return {
+          place,
+          error: 'provider_unavailable',
+          provider_unavailable: true,
+          requested_provider: 'imd_warnings',
+          message: 'IMD district forecast provider (imd_warnings) is not implemented.',
+          result: {
+            layer: 'rainfall',
+            status: 'error',
+            value: null,
+            summary: 'Provider imd_warnings is unavailable (not implemented).',
+            provenance: {
+              source: 'India Meteorological Department (IMD)',
+              url: 'https://mausam.imd.gov.in/',
+              kind: 'measured',
+              retrieved_at: now,
+              as_of: now,
+              license: 'IMD Attribution Required',
+              confidence: 'low',
+            },
+            warnings: ['provider_unavailable: imd_warnings client is not implemented.'],
+          },
+        };
       }
+      const nasa = await fetchNasaPowerClimatology(place.lat, place.lon).catch(() => null);
+      const resolvedDist = resolveDistrict(place.lat, place.lon);
+      const rainRes = buildRainfallLayer(nasa, false, resolvedDist?.district.id ?? null);
       return { place, result: rainRes };
     }
 
@@ -373,27 +433,41 @@ export async function executeMcpTool(
       const { place } = await resolvePlace(placeOrCoords, radiusKm);
       const gridRadius =
         typeof args.radius_km === 'number' && Number.isFinite(args.radius_km) ? args.radius_km : 4;
+      const gridSize =
+        typeof args.grid_size === 'number' && Number.isFinite(args.grid_size)
+          ? Math.max(16, Math.min(192, Math.round(args.grid_size)))
+          : 96;
       const exag =
         typeof args.exaggeration === 'number' && Number.isFinite(args.exaggeration)
           ? Math.max(1, Math.min(5, args.exaggeration))
           : 2.4;
-      const terrainLayer = await buildTerrainLayer(place).catch(() => null);
       const grid = await fetchDemElevationGrid(
         place.lat,
         place.lon,
         gridRadius,
         place.short_name,
         place.district,
-        terrainLayer?.value ?? null,
-        10
+        gridSize
       );
-      const scultaScript = generateScultaPipeScript(grid, exag, 'topographic');
+      const openscad = generateOpenScadTerrainExport(grid, exag, 120);
       return {
         place,
         grid,
-        sculta_pipe_script: scultaScript,
-        download_endpoint: `/api/terrain-grid?lat=${place.lat}&lon=${place.lon}&radius_km=${gridRadius}`,
-        summary: `Built ${grid.rows}x${grid.cols} DEM terrain model for ${place.short_name} (${grid.min_m}m–${grid.max_m}m, relief ${grid.relief_m}m).`,
+        openscad_script: openscad.scad,
+        openscad_heightmap_dat: openscad.dat,
+        openscad_meta: {
+          scad_filename: openscad.scadFilename,
+          dat_filename: openscad.datFilename,
+          rows: openscad.rows,
+          cols: openscad.cols,
+          spacing_m: openscad.spacing_m,
+          zoom: grid.zoom ?? null,
+          tile_count: grid.tile_count ?? null,
+          model_width_mm: openscad.modelWidthMm,
+          plinth_height_mm: openscad.plinthHeightMm,
+        },
+        download_endpoint: `/api/terrain-grid?lat=${place.lat}&lon=${place.lon}&radius_km=${gridRadius}&grid_size=${gridSize}`,
+        summary: `Built ${grid.rows}x${grid.cols} Terrarium DEM terrain model (${grid.spacing_m}m spacing, z=${grid.zoom ?? 'n/a'}, ${grid.tile_count ?? 0} tiles) for ${place.short_name} (${grid.min_m}m–${grid.max_m}m, relief ${grid.relief_m}m).`,
       };
     }
 
@@ -409,9 +483,18 @@ export interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-export async function handleMcpJsonRpc(body: JsonRpcRequest): Promise<Record<string, unknown>> {
+export async function handleMcpJsonRpc(
+  body: JsonRpcRequest
+): Promise<Record<string, unknown> | null> {
+  const isNotification =
+    !Object.prototype.hasOwnProperty.call(body, 'id') || body.id === undefined;
   const id = body.id ?? null;
   const method = body.method ?? '';
+
+  // JSON-RPC 2.0 notifications omit `id` and must receive no JSON-RPC response body (HTTP 202).
+  if (isNotification) {
+    return null;
+  }
 
   if (method === 'initialize') {
     return {
@@ -455,13 +538,19 @@ export async function handleMcpJsonRpc(body: JsonRpcRequest): Promise<Record<str
         : {};
     try {
       const data = await executeMcpTool(name, args);
+      const isProviderErr = Boolean(
+        data &&
+          typeof data === 'object' &&
+          'provider_unavailable' in data &&
+          (data as { provider_unavailable?: boolean }).provider_unavailable
+      );
       return {
         jsonrpc: '2.0',
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
           structuredContent: data,
-          isError: false,
+          isError: isProviderErr,
         },
       };
     } catch (err) {

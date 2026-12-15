@@ -8,9 +8,9 @@ export const MH_BOUNDS = {
   east: 80.95,
 } as const;
 
-export type GeoPosition = [number, number];
-export type GeoLinearRing = GeoPosition[];
-export type GeoPolygonCoords = GeoLinearRing[];
+export type GeoPosition = readonly [number, number];
+export type GeoLinearRing = readonly GeoPosition[];
+export type GeoPolygonCoords = readonly GeoLinearRing[];
 
 export interface DistrictGeoPolygon {
   type: 'Polygon';
@@ -146,40 +146,230 @@ export function pointInPolygon(lat: number, lon: number, geometry: DistrictGeome
   return false;
 }
 
+/** Konkan coastal districts bordering the Arabian Sea (eligible for nearshore coastal snap). */
+const KONKAN_COASTAL_DISTRICTS = new Set([
+  'palghar',
+  'thane',
+  'mumbai_suburban',
+  'mumbai_city',
+  'raigad',
+  'ratnagiri',
+  'sindhudurg',
+]);
+
+/** Default simplification tolerance along shared land borders (km). */
+const LAND_BORDER_SNAP_KM = 0.75;
+/** Default nearshore fallback distance west of the Konkan Arabian Sea coastline (km). */
+const COASTAL_NEARSHORE_SNAP_KM = 15;
+/** Coastal latitude window strictly between Goa's north border and Gujarat/Daman's south border. */
+const KONKAN_COAST_MIN_LAT = 15.72;
+const KONKAN_COAST_MAX_LAT = 20.15;
+
+export interface DistrictResolutionResult {
+  district: DistrictRecord;
+  method: 'polygon' | 'nearest_edge';
+  distance_km: number;
+}
+
+export interface ResolveDistrictOptions {
+  /** Max nearshore coastal snap west of Konkan coastline (km). Defaults to 15. */
+  coastalSnapKm?: number;
+  /** Max land-border simplification snap (km). Defaults to 0.75. */
+  landBorderSnapKm?: number;
+}
+
+interface ClosestSegmentHit {
+  distKm: number;
+  closestLon: number;
+  closestLat: number;
+}
+
 /**
- * Resolve the exact Maharashtra district containing (lat, lon) via bounding-box pre-filter
- * and real 36-district GeoJSON polygon inclusion (with MultiPolygon & hole support).
- * Returns null if the point lies outside all 36 Maharashtra districts.
+ * Compute shortest distance from (lat, lon) to any boundary edge segment of a district geometry,
+ * using equirectangular bbox pruning for speed and haversine verification for the winning segment.
  */
-export function resolveDistrictByPoint(
+function nearestEdgeOnGeometry(
   lat: number,
-  lon: number
-): { district: DistrictRecord; method: 'polygon' } | null {
+  lon: number,
+  geometry: DistrictGeometry,
+  maxDistKm: number,
+  cosLat: number
+): ClosestSegmentHit | null {
+  const maxDegLat = maxDistKm / 110.5;
+  const maxDegLon = maxDegLat / cosLat;
+  const kmPerDegLat = 111.32;
+  const kmPerDegLon = 111.32 * cosLat;
+
+  let bestSqKm = maxDistKm * maxDistKm;
+  let bestLon = 0;
+  let bestLat = 0;
+  let found = false;
+
+  const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+  for (const rings of polygons) {
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const ax = ring[j][0];
+        const ay = ring[j][1];
+        const bx = ring[i][0];
+        const by = ring[i][1];
+
+        // Fast segment bbox reject
+        if (
+          lon < (ax < bx ? ax : bx) - maxDegLon ||
+          lon > (ax > bx ? ax : bx) + maxDegLon ||
+          lat < (ay < by ? ay : by) - maxDegLat ||
+          lat > (ay > by ? ay : by) + maxDegLat
+        ) {
+          continue;
+        }
+
+        const dx = (bx - ax) * kmPerDegLon;
+        const dy = (by - ay) * kmPerDegLat;
+        const px = (lon - ax) * kmPerDegLon;
+        const py = (lat - ay) * kmPerDegLat;
+
+        const lenSq = dx * dx + dy * dy;
+        let t = 0;
+        if (lenSq > 0) {
+          t = (px * dx + py * dy) / lenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+        }
+
+        const rx = px - t * dx;
+        const ry = py - t * dy;
+        const distSq = rx * rx + ry * ry;
+        if (distSq <= bestSqKm) {
+          bestSqKm = distSq;
+          bestLon = ax + t * (bx - ax);
+          bestLat = ay + t * (by - ay);
+          found = true;
+        }
+      }
+    }
+  }
+
+  if (!found) return null;
+  const distKm = haversineKm(lat, lon, bestLat, bestLon);
+  if (distKm > maxDistKm) return null;
+  return { distKm, closestLon: bestLon, closestLat: bestLat };
+}
+
+/**
+ * Resolve the Maharashtra district containing (lat, lon):
+ * 1. Bounding-box precheck + exact GeoJSON Polygon/MultiPolygon inclusion (respecting interior holes).
+ * 2. If no polygon hit, fall back to nearest boundary edge distance (NOT centroid):
+ *    - Within `landBorderSnapKm` (default 0.75 km) on any state boundary to absorb polygon simplification
+ *      jitter on border-straddling features (e.g. Totladoh Dam, Gateway of India) without snapping
+ *      neighbouring out-of-state towns (Nipani, Burhanpur, Belagavi, Adilabad, Silvassa, Vapi).
+ *    - Within `coastalSnapKm` (default 15 km) strictly west of the Konkan Arabian Sea coastline
+ *      (15.72°–20.15°N) for nearshore coastal points, piers, and islands.
+ * 3. Otherwise return `null` (outside Maharashtra).
+ */
+export function resolveDistrict(
+  lat: number,
+  lon: number,
+  options?: ResolveDistrictOptions
+): DistrictResolutionResult | null {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+  const landSnapKm = Math.max(0, options?.landBorderSnapKm ?? LAND_BORDER_SNAP_KM);
+  const coastalSnapKm = Math.max(landSnapKm, options?.coastalSnapKm ?? COASTAL_NEARSHORE_SNAP_KM);
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const outerPadLat = coastalSnapKm / 110.5;
+  const outerPadLon = outerPadLat / cosLat;
+
   if (
-    lon < MH_UNION_BBOX[0] ||
-    lon > MH_UNION_BBOX[2] ||
-    lat < MH_UNION_BBOX[1] ||
-    lat > MH_UNION_BBOX[3]
+    lon < MH_UNION_BBOX[0] - outerPadLon ||
+    lon > MH_UNION_BBOX[2] + outerPadLon ||
+    lat < MH_UNION_BBOX[1] - outerPadLat ||
+    lat > MH_UNION_BBOX[3] + outerPadLat
   ) {
     return null;
   }
 
-  for (const entry of MH_DISTRICT_BOUNDARIES) {
-    const [minLon, minLat, maxLon, maxLat] = entry.bbox;
-    if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
-    if (pointInPolygon(lat, lon, entry.geometry)) {
-      return { district: entry.district, method: 'polygon' };
+  // Stage 1: Exact point-in-polygon with per-district bbox precheck
+  if (
+    lon >= MH_UNION_BBOX[0] &&
+    lon <= MH_UNION_BBOX[2] &&
+    lat >= MH_UNION_BBOX[1] &&
+    lat <= MH_UNION_BBOX[3]
+  ) {
+    for (const entry of MH_DISTRICT_BOUNDARIES) {
+      const [minLon, minLat, maxLon, maxLat] = entry.bbox;
+      if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+      if (pointInPolygon(lat, lon, entry.geometry)) {
+        return { district: entry.district, method: 'polygon', distance_km: 0 };
+      }
     }
   }
-  return null;
+
+  // Stage 2: Nearest-edge-distance fallback (NOT centroid)
+  if (coastalSnapKm <= 0) return null;
+
+  const inKonkanLatBand = lat >= KONKAN_COAST_MIN_LAT && lat <= KONKAN_COAST_MAX_LAT;
+  let bestDistrict: DistrictRecord | null = null;
+  let bestDistKm = Infinity;
+
+  for (const entry of MH_DISTRICT_BOUNDARIES) {
+    const canCoastalSnap =
+      inKonkanLatBand && coastalSnapKm > landSnapKm && KONKAN_COASTAL_DISTRICTS.has(entry.id);
+    const maxSnapForDistrict = canCoastalSnap ? coastalSnapKm : landSnapKm;
+    if (maxSnapForDistrict <= 0) continue;
+
+    const searchKm = Math.min(maxSnapForDistrict, bestDistKm);
+    const padLat = searchKm / 110.5;
+    const padLon = padLat / cosLat;
+    const [minLon, minLat, maxLon, maxLat] = entry.bbox;
+    if (
+      lon < minLon - padLon ||
+      lon > maxLon + padLon ||
+      lat < minLat - padLat ||
+      lat > maxLat + padLat
+    ) {
+      continue;
+    }
+
+    const hit = nearestEdgeOnGeometry(lat, lon, entry.geometry, searchKm, cosLat);
+    if (!hit) continue;
+
+    // Points beyond the tight land-border simplification tolerance are accepted ONLY when
+    // strictly west of the Konkan Arabian Sea coastline (never inland into neighbouring states).
+    if (hit.distKm > landSnapKm && (!canCoastalSnap || lon >= hit.closestLon)) {
+      continue;
+    }
+
+    if (hit.distKm < bestDistKm) {
+      bestDistKm = hit.distKm;
+      bestDistrict = entry.district;
+    }
+  }
+
+  if (!bestDistrict) return null;
+  return {
+    district: bestDistrict,
+    method: 'nearest_edge',
+    distance_km: Number(bestDistKm.toFixed(2)),
+  };
 }
 
 /**
- * Exact Maharashtra state membership check backed by the union of all 36 real ADM2 district polygons.
+ * Backward-compatible alias for `resolveDistrict(lat, lon)`.
+ */
+export function resolveDistrictByPoint(
+  lat: number,
+  lon: number
+): DistrictResolutionResult | null {
+  return resolveDistrict(lat, lon);
+}
+
+/**
+ * Exact Maharashtra land-membership check backed by the union of all 36 ADM2 district polygons
+ * plus a tight 0.75 km boundary-simplification tolerance (with zero offshore Arabian Sea bleed).
  */
 export function isPointInMaharashtra(lat: number, lon: number): boolean {
-  return resolveDistrictByPoint(lat, lon) !== null;
+  return resolveDistrict(lat, lon, { coastalSnapKm: LAND_BORDER_SNAP_KM }) !== null;
 }
 
 /**

@@ -195,6 +195,8 @@ export function createOriginHostGuard(options?: {
     if (result.allowedOriginHeader) {
       res.setHeader('Access-Control-Allow-Origin', result.allowedOriginHeader);
       res.setHeader('Vary', 'Origin');
+    }
+    if (result.allowedOriginHeader || req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Mcp-Session-Id');
     }
@@ -206,4 +208,42 @@ export function createOriginHostGuard(options?: {
 
     next();
   };
+}
+
+/**
+ * Strictly parses a finite number from untrusted query/body input.
+ * Rejects undefined, null, empty/whitespace strings, booleans, arrays, objects, NaN, and ±Infinity.
+ */
+export function parseFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/** Parses a finite latitude strictly within [-90, 90]. */
+export function parseLatitude(raw: unknown): number | null {
+  const n = parseFiniteNumber(raw);
+  if (n === null || n < -90 || n > 90) return null;
+  return n;
+}
+
+/** Parses a finite longitude strictly within [-180, 180]. */
+export function parseLongitude(raw: unknown): number | null {
+  const n = parseFiniteNumber(raw);
+  if (n === null || n < -180 || n > 180) return null;
+  return n;
+}
+
+/** Parses a strictly positive finite number (> 0). */
+export function parsePositiveNumber(raw: unknown): number | null {
+  const n = parseFiniteNumber(raw);
+  if (n === null || n <= 0) return null;
+  return n;
 }

@@ -6,11 +6,22 @@ import {
   useMap,
 } from '@vis.gl/react-google-maps';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AreaProfile, FeaturePin, LayerId, LiveSpatialGrid } from '../types/geo';
+import type {
+  AreaProfile,
+  FeaturePin,
+  LayerId,
+  LiveSpatialGrid,
+  WmsOverlayCapability,
+} from '../types/geo';
 import { EXTRA_OVERLAYS, type ExtraOverlayId } from '../mcp/layerApis';
 import type { GeoJsonFeatureCollection } from '../mcp/mapBuilder';
 import { LAYER_META } from '../mcp/presets';
-import { clamp01, latToMercatorY, mercatorYToLat } from '../mcp/spatialFields';
+import {
+  clamp01,
+  latToMercatorY,
+  mercatorYToLat,
+  sampleLivePrecipMmPerHr,
+} from '../mcp/spatialFields';
 import { computeSquareBoundsFromDrag, type DrawnSquareBounds } from '../mcp/terrain3d';
 import { GoogleMapFieldController } from './GoogleMapFieldOverlay';
 
@@ -20,11 +31,14 @@ interface MapCanvasProps {
   profile: AreaProfile;
   baseMap: BaseMapId;
   activeExtraOverlays: Record<ExtraOverlayId, boolean>;
+  wmsCapabilities: Record<string, WmsOverlayCapability>;
   overlayOpacity: number;
   enabledLayers: Record<LayerId, boolean>;
   focusedLayer: LayerId | null;
   focusedFeature: FeaturePin | null;
   showStencil: boolean;
+  showSoilMoisture: boolean;
+  liveSpatialGrid: LiveSpatialGrid | null;
   customGeoJson: GeoJsonFeatureCollection | null;
   drawSquareMode: boolean;
   drawnSquare: DrawnSquareBounds | null;
@@ -78,6 +92,18 @@ function tileToEpsg3857Bbox(x: number, y: number, zoom: number): string {
   return `${minX},${minY},${maxX},${maxY}`;
 }
 
+function tileToEpsg4326Bbox(x: number, y: number, zoom: number, version: '1.1.1' | '1.3.0'): string {
+  const n = Math.pow(2, zoom);
+  const minLon = (x / n) * 360 - 180;
+  const maxLon = ((x + 1) / n) * 360 - 180;
+  const maxLat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
+  const minLat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
+  // WMS 1.3.0 EPSG:4326 uses lat,lon axis order; WMS 1.1.1 uses lon,lat.
+  return version === '1.3.0'
+    ? `${minLat},${minLon},${maxLat},${maxLon}`
+    : `${minLon},${minLat},${maxLon},${maxLat}`;
+}
+
 function offsetLatLon(
   lat: number,
   lon: number,
@@ -94,11 +120,14 @@ function GoogleMapInner({
   profile,
   baseMap,
   activeExtraOverlays,
+  wmsCapabilities,
   overlayOpacity,
   enabledLayers,
   focusedLayer,
   focusedFeature,
   showStencil,
+  showSoilMoisture,
+  liveSpatialGrid,
   customGeoJson,
   drawnSquare,
   onMapReady,
@@ -109,6 +138,8 @@ function GoogleMapInner({
   const map = useMap();
   const fieldControllerRef = useRef<GoogleMapFieldController | null>(null);
   const squareRectRef = useRef<google.maps.Rectangle | null>(null);
+  const overlayTileLayersRef = useRef<google.maps.ImageMapType[]>([]);
+  const overlayOpacityRef = useRef<number>(overlayOpacity);
   const lastCoordsRef = useRef<string>('');
   const [activePopup, setActivePopup] = useState<ActivePopupState | null>(null);
 
@@ -198,6 +229,7 @@ function GoogleMapInner({
         activeFieldLayer: focusedLayer,
         enabledLayers,
         fieldOpacity: overlayOpacity,
+        showSoilMoisture,
         onLiveGridChange,
       });
     }
@@ -214,38 +246,53 @@ function GoogleMapInner({
       activeFieldLayer: focusedLayer,
       enabledLayers,
       fieldOpacity: overlayOpacity,
+      showSoilMoisture,
       onLiveGridChange,
     });
-  }, [profile, focusedLayer, enabledLayers, overlayOpacity, onLiveGridChange]);
+  }, [profile, focusedLayer, enabledLayers, overlayOpacity, showSoilMoisture, onLiveGridChange]);
 
   // Sync official government WMS (ISRO Bhuvan) & Esri Relief Tile Overlays via ImageMapType
+  // Uses verified GetCapabilities SRS/version (EPSG:3857 or EPSG:4326 fallback) and skips unavailable WMS layers.
   useEffect(() => {
     if (!map) return;
     map.overlayMapTypes.clear();
+    const created: google.maps.ImageMapType[] = [];
 
     for (const spec of EXTRA_OVERLAYS) {
       if (!activeExtraOverlays[spec.id]) continue;
 
+      const cap = spec.protocol === 'OGC WMS' ? wmsCapabilities[spec.id] : undefined;
+      if (spec.protocol === 'OGC WMS' && cap && !cap.available) {
+        continue;
+      }
+
+      const wmsSrs = cap?.srs ?? 'EPSG:3857';
+      const wmsVersion = cap?.version ?? '1.1.1';
+      const wmsLayerName = cap?.layer ?? spec.wmsLayer;
+
       const tileLayer = new google.maps.ImageMapType({
         name: spec.label,
         tileSize: new google.maps.Size(256, 256),
-        opacity: overlayOpacity,
+        opacity: overlayOpacityRef.current,
         getTileUrl: (coord, zoom) => {
-          if (spec.protocol === 'OGC WMS' && spec.wmsLayer) {
-            const bbox = tileToEpsg3857Bbox(coord.x, coord.y, zoom);
+          if (spec.protocol === 'OGC WMS' && wmsLayerName) {
+            const bbox =
+              wmsSrs === 'EPSG:3857'
+                ? tileToEpsg3857Bbox(coord.x, coord.y, zoom)
+                : tileToEpsg4326Bbox(coord.x, coord.y, zoom, wmsVersion);
             const params = new URLSearchParams({
               service: 'WMS',
               request: 'GetMap',
-              layers: spec.wmsLayer,
+              layers: wmsLayerName,
               styles: '',
               format: 'image/png',
               transparent: 'true',
-              version: '1.1.1',
+              version: wmsVersion,
               width: '256',
               height: '256',
-              srs: 'EPSG:3857',
               bbox,
             });
+            params.set(wmsVersion === '1.3.0' ? 'crs' : 'srs', wmsSrs);
             return `${spec.url}?${params.toString()}`;
           }
           return spec.url
@@ -254,13 +301,24 @@ function GoogleMapInner({
             .replace('{y}', String(coord.y));
         },
       });
+      created.push(tileLayer);
       map.overlayMapTypes.push(tileLayer);
     }
+    overlayTileLayersRef.current = created;
 
     return () => {
       map.overlayMapTypes.clear();
+      overlayTileLayersRef.current = [];
     };
-  }, [map, activeExtraOverlays, overlayOpacity]);
+  }, [map, activeExtraOverlays, wmsCapabilities]);
+
+  // Update ImageMapType opacity in place without clearing or re-requesting WMS tiles
+  useEffect(() => {
+    overlayOpacityRef.current = overlayOpacity;
+    for (const layer of overlayTileLayersRef.current) {
+      layer.setOpacity(overlayOpacity);
+    }
+  }, [overlayOpacity]);
 
   // Sync custom uploaded GeoJSON (e.g. GSI Bhukosh) via native map.data layer
   useEffect(() => {
@@ -360,25 +418,39 @@ function GoogleMapInner({
     }
     if (effectiveField === 'wind' && profile.layers.wind.value) {
       const v = profile.layers.wind.value;
+      const climKmh =
+        v.climatology_ann_kmh ??
+        (v.climatology_ann_ms != null ? Math.round(v.climatology_ann_ms * 3.6 * 10) / 10 : null);
       return {
         title: 'Wind',
         detail: `${v.speed_10m_kmh ?? '—'} km/h · Gusts ${v.gusts_10m_kmh ?? '—'} km/h`,
         color: '#0284c7',
         lines: [
           `10m: ${v.speed_10m_kmh ?? 'N/A'} km/h (gusts ${v.gusts_10m_kmh ?? 'N/A'} km/h)`,
-          `80m hub: ${v.speed_80m_kmh ?? 'N/A'} km/h · Dir ${v.direction_deg ?? '—'}°`,
+          `80m hub: ${v.speed_80m_kmh ?? 'N/A'} km/h · 30-yr mean: ${climKmh ?? 'N/A'} km/h · Dir ${v.direction_deg ?? '—'}°`,
           `API: ${profile.layers.wind.provenance.source}`,
         ],
       };
     }
     if (effectiveField === 'rainfall' && profile.layers.rainfall.value) {
       const v = profile.layers.rainfall.value;
+      const livePrecip = sampleLivePrecipMmPerHr(
+        profile.place.lat,
+        profile.place.lon,
+        liveSpatialGrid
+      );
       return {
         title: 'Rain',
-        detail: `${v.annual_mm} mm/yr · ${v.monsoon_pct}% monsoon`,
+        detail:
+          livePrecip !== null
+            ? `${v.annual_mm} mm/yr · Now ${livePrecip.toFixed(1)} mm/h`
+            : `${v.annual_mm} mm/yr · ${v.monsoon_pct}% monsoon`,
         color: '#2563eb',
         lines: [
-          `Annual: ${v.annual_mm} mm/yr (${v.monsoon_mm} mm Jun–Sep)`,
+          `IMD 1971–2020 (50-yr) LPA / Normal: ${v.annual_mm} mm/yr (${v.monsoon_mm} mm Jun–Sep)`,
+          livePrecip !== null
+            ? `Live Open-Meteo precip: ${livePrecip.toFixed(1)} mm/h`
+            : 'Live precip: unavailable',
           `API: ${profile.layers.rainfall.provenance.source}`,
         ],
       };
@@ -387,9 +459,13 @@ function GoogleMapInner({
       const v = profile.layers.groundwater.value;
       return {
         title: 'Aquifer',
-        detail: v.aquifer,
+        detail: `${v.aquifer} · No live telemetry`,
         color: '#0d9488',
-        lines: [v.aquifer, `Agency: ${v.agency}`],
+        lines: [
+          v.aquifer,
+          `Agency: ${v.agency}`,
+          'No live groundwater telemetry client implemented',
+        ],
       };
     }
     if (effectiveField === 'minerals' && profile.layers.minerals.value) {
@@ -409,7 +485,7 @@ function GoogleMapInner({
         color: '#854d0e',
         lines: [
           v.inferred_class,
-          `Clay ${v.clay_pct ?? '—'}% · pH ${v.ph ?? '—'} · Moisture ${v.moisture_m3_m3 ?? '—'} m³/m³`,
+          `Clay ${v.clay_pct ?? '—'}% · pH ${v.ph ?? '—'} · Moisture (0–1 cm) ${v.moisture_m3_m3 ?? '—'} m³/m³`,
         ],
       };
     }
@@ -422,8 +498,33 @@ function GoogleMapInner({
         lines: [v.dominant_crops.join(', '), `Zone: ${v.agro_climatic_zone}`],
       };
     }
+    if (effectiveField === 'forest') {
+      const v = profile.layers.forest.value;
+      const count = v?.features.length ?? 0;
+      const bhuvanReady =
+        activeExtraOverlays.bhuvan_lulc_1516 &&
+        wmsCapabilities.bhuvan_lulc_1516?.available !== false;
+      return {
+        title: 'Forest',
+        detail:
+          count > 0
+            ? `${count} OSM polygons mapped`
+            : bhuvanReady
+              ? '0 OSM polygons · Bhuvan LULC active'
+              : 'No forest data in radius',
+        color: '#15803d',
+        lines: [
+          count > 0
+            ? `${v?.protected_count ?? 0} protected, ${v?.wooded_count ?? 0} wooded/park polygons in radius`
+            : 'No OSM forest/park polygons in search radius',
+          bhuvanReady
+            ? 'ISRO Bhuvan 1:50K LULC WMS overlay active'
+            : 'Enable ISRO Bhuvan LULC WMS in Layers (if available) for 1:50K canopy tiles',
+        ],
+      };
+    }
     return null;
-  }, [effectiveField, profile]);
+  }, [effectiveField, profile, liveSpatialGrid, activeExtraOverlays, wmsCapabilities]);
 
   const badgePos = useMemo(
     () => offsetLatLon(profile.place.lat, profile.place.lon, 0.35, 58),
@@ -494,8 +595,8 @@ function GoogleMapInner({
         <AdvancedMarker
           position={badgePos}
           zIndex={560}
-          anchorLeft="0%"
-          anchorTop="50%"
+          anchorLeft="-50%"
+          anchorTop="-50%"
           onClick={() =>
             setActivePopup({
               lat: badgePos.lat,
@@ -593,11 +694,14 @@ export function MapCanvas({
   profile,
   baseMap,
   activeExtraOverlays,
+  wmsCapabilities,
   overlayOpacity,
   enabledLayers,
   focusedLayer,
   focusedFeature,
   showStencil,
+  showSoilMoisture,
+  liveSpatialGrid,
   customGeoJson,
   drawSquareMode,
   drawnSquare,
@@ -605,7 +709,8 @@ export function MapCanvas({
   onMapClick,
   onLiveGridChange,
 }: MapCanvasProps) {
-  const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
+  const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+  const mapId = (import.meta.env.VITE_GOOGLE_MAPS_MAP_ID || '').trim() || 'DEMO_MAP_ID';
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<google.maps.Map | null>(null);
   const dragStateRef = useRef<{
@@ -719,42 +824,64 @@ export function MapCanvas({
       aria-label="Interactive Maharashtra geographical map"
       role="application"
     >
-      <APIProvider apiKey={apiKey} libraries={['marker']} language="en" region="IN">
-        <GoogleMap
-          mapId="DEMO_MAP_ID"
-          renderingType="RASTER"
-          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-          defaultCenter={{ lat: profile.place.lat, lng: profile.place.lon }}
-          defaultZoom={12}
-          mapTypeId={GOOGLE_MAP_TYPE_BY_BASE[baseMap]}
-          gestureHandling={drawSquareMode ? 'none' : 'greedy'}
-          disableDefaultUI={true}
-          zoomControl={!drawSquareMode}
-          clickableIcons={false}
-          style={{ width: '100%', height: '100%' }}
-          onClick={(ev) => {
-            if (drawSquareMode) return;
-            if (ev.detail.latLng) {
-              onMapClick(ev.detail.latLng.lat, ev.detail.latLng.lng);
-            }
-          }}
+      {!apiKey ? (
+        <div
+          data-testid="maps-api-key-missing"
+          className="flex h-full w-full items-center justify-center bg-[#f4f4f1] p-6"
         >
-          <GoogleMapInner
-            profile={profile}
-            baseMap={baseMap}
-            activeExtraOverlays={activeExtraOverlays}
-            overlayOpacity={overlayOpacity}
-            enabledLayers={enabledLayers}
-            focusedLayer={focusedLayer}
-            focusedFeature={focusedFeature}
-            showStencil={showStencil}
-            customGeoJson={customGeoJson}
-            drawnSquare={drawnSquare}
-            onMapReady={handleMapReady}
-            onLiveGridChange={onLiveGridChange}
-          />
-        </GoogleMap>
-      </APIProvider>
+          <div className="max-w-md rounded-[18px] border border-[rgba(20,22,25,0.12)] bg-white p-6 text-center shadow-[0_14px_36px_rgba(20,22,25,0.10)]">
+            <h2 className="text-[16px] font-semibold text-[#141619]">
+              Google Maps API Key Required
+            </h2>
+            <p className="mt-2 text-[13px] leading-[1.5] text-[#434954]">
+              Set <code className="font-mono-tabular rounded bg-[#f2f2ee] px-1.5 py-0.5 text-[#141619]">VITE_GOOGLE_MAPS_API_KEY</code> in your <code className="font-mono-tabular rounded bg-[#f2f2ee] px-1.5 py-0.5 text-[#141619]">.env</code> file (and optionally <code className="font-mono-tabular rounded bg-[#f2f2ee] px-1.5 py-0.5 text-[#141619]">VITE_GOOGLE_MAPS_MAP_ID</code>) to load the interactive Maharashtra map.
+            </p>
+            <p className="mt-2 text-[11.5px] text-[#6c7380]">
+              The MCP endpoint (<code>/mcp</code>) and REST API (<code>/api/*</code>) remain available without a Maps key.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <APIProvider apiKey={apiKey} libraries={['marker']} language="en" region="IN">
+          <GoogleMap
+            mapId={mapId}
+            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+            renderingType="RASTER"
+            defaultCenter={{ lat: profile.place.lat, lng: profile.place.lon }}
+            defaultZoom={12}
+            mapTypeId={GOOGLE_MAP_TYPE_BY_BASE[baseMap]}
+            gestureHandling={drawSquareMode ? 'none' : 'greedy'}
+            disableDefaultUI={true}
+            zoomControl={!drawSquareMode}
+            clickableIcons={false}
+            style={{ width: '100%', height: '100%' }}
+            onClick={(ev) => {
+              if (drawSquareMode) return;
+              if (ev.detail.latLng) {
+                onMapClick(ev.detail.latLng.lat, ev.detail.latLng.lng);
+              }
+            }}
+          >
+            <GoogleMapInner
+              profile={profile}
+              baseMap={baseMap}
+              activeExtraOverlays={activeExtraOverlays}
+              wmsCapabilities={wmsCapabilities}
+              overlayOpacity={overlayOpacity}
+              enabledLayers={enabledLayers}
+              focusedLayer={focusedLayer}
+              focusedFeature={focusedFeature}
+              showStencil={showStencil}
+              showSoilMoisture={showSoilMoisture}
+              liveSpatialGrid={liveSpatialGrid}
+              customGeoJson={customGeoJson}
+              drawnSquare={drawnSquare}
+              onMapReady={handleMapReady}
+              onLiveGridChange={onLiveGridChange}
+            />
+          </GoogleMap>
+        </APIProvider>
+      )}
 
       {/* Transparent pointer-capture layer when Draw Square mode is active */}
       {drawSquareMode && (

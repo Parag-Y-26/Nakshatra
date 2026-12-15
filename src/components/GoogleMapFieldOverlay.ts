@@ -10,20 +10,23 @@ import {
 import {
   AQI_COLOR_STOPS,
   CROPS_COLOR_STOPS,
-  FOREST_COLOR_STOPS,
   GROUNDWATER_COLOR_STOPS,
   MINERALS_COLOR_STOPS,
   RAINFALL_COLOR_STOPS,
   SOIL_COLOR_STOPS,
+  SOIL_MOISTURE_COLOR_STOPS,
   WIND_COLOR_STOPS,
+  SpatialGridFetchGuard,
   clamp01,
   extractMarchingSquaresSegments,
   interpolateColorRamp,
   latToMercatorY,
   mercatorYToLat,
+  normalizeEaqi,
   sampleAqiField,
   sampleRainfallField,
   sampleRealTerrestrialField,
+  sampleSoilMoistureField,
   sampleWindVector,
 } from '../mcp/spatialFields';
 
@@ -32,6 +35,7 @@ export interface GoogleFieldOverlayConfig {
   activeFieldLayer: LayerId | null;
   enabledLayers: Record<LayerId, boolean>;
   fieldOpacity: number;
+  showSoilMoisture?: boolean;
   onLiveGridChange?: (grid: LiveSpatialGrid | null) => void;
 }
 
@@ -70,27 +74,10 @@ interface AmbientMote {
   driftY: number;
 }
 
-interface MineralGlint {
-  x: number;
-  y: number;
-  phase: number;
-  period: number;
-  size: number;
-}
-
-interface HydratedHex {
-  x: number;
-  y: number;
-  rPx: number;
-  lat: number;
-  lon: number;
-  t: number;
-}
-
 /**
  * google.maps.OverlayView-backed dual-canvas spatial effects engine.
- * Gives every one of the 10 Maharashtra Geo MCP layers a distinct, physics-grounded
- * cartographic field (static canvas) paired with a signature live effect (animated canvas).
+ * Gives every one of the 10 Maharashtra Geo MCP layers a georeferenced cartographic
+ * field (static canvas) paired with live motion only for wind, AQI haze, and active rain (>0.1 mm/h).
  */
 export class GoogleMapFieldController {
   private map: google.maps.Map;
@@ -106,10 +93,6 @@ export class GoogleMapFieldController {
   private rainDrops: RainDrop[] = [];
   private rainSplashes: RainSplash[] = [];
   private aqiMotes: AmbientMote[] = [];
-  private forestMotes: AmbientMote[] = [];
-  private mineralGlints: MineralGlint[] = [];
-  private hydratedHexes: HydratedHex[] = [];
-  private lastActiveField: LayerId | null = null;
 
   private rafId: number | null = null;
   private lastTime = 0;
@@ -127,9 +110,7 @@ export class GoogleMapFieldController {
   private destroyed = false;
   private listeners: google.maps.MapsEventListener[] = [];
   private liveGrid: LiveSpatialGrid | null = null;
-  private liveGridCache = new Map<string, LiveSpatialGrid>();
-  private activeGridFetchKey = '';
-  private gridFetchAbort: AbortController | null = null;
+  private gridFetchGuard = new SpatialGridFetchGuard(24);
 
   constructor(map: google.maps.Map, initialConfig: GoogleFieldOverlayConfig) {
     this.map = map;
@@ -207,7 +188,6 @@ export class GoogleMapFieldController {
     if (prevField !== nextField && this.animCtx) {
       this.animCtx.clearRect(0, 0, this.width, this.height);
     }
-    this.lastActiveField = nextField;
 
     this.ensureLiveSpatialGrid();
     this.renderStaticField();
@@ -217,10 +197,7 @@ export class GoogleMapFieldController {
   public destroy(): void {
     this.destroyed = true;
     this.stopAnimation();
-    if (this.gridFetchAbort) {
-      this.gridFetchAbort.abort();
-      this.gridFetchAbort = null;
-    }
+    this.gridFetchGuard.destroy();
     for (const l of this.listeners) {
       l.remove();
     }
@@ -260,44 +237,31 @@ export class GoogleMapFieldController {
     const east = Math.ceil(this.viewBounds.east / quant) * quant;
 
     const key = `${gridLayer}:${south.toFixed(2)},${west.toFixed(2)},${north.toFixed(2)},${east.toFixed(2)}`;
-    const cached = this.liveGridCache.get(key);
-    if (cached) {
-      if (this.liveGrid !== cached) {
-        this.liveGrid = cached;
-        this.config.onLiveGridChange?.(cached);
-      }
-      return;
-    }
-    if (this.activeGridFetchKey === key) return;
-
-    if (this.gridFetchAbort) {
-      this.gridFetchAbort.abort();
-    }
-    const controller = new AbortController();
-    this.gridFetchAbort = controller;
-    this.activeGridFetchKey = key;
-
     const url = `/api/spatial-grid?layer=${gridLayer}&south=${south.toFixed(3)}&west=${west.toFixed(3)}&north=${north.toFixed(3)}&east=${east.toFixed(3)}`;
-    void fetch(url, { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((grid: LiveSpatialGrid | null) => {
-        if (this.destroyed || !grid || !Array.isArray(grid.points) || grid.points.length < 4) {
+
+    void this.gridFetchGuard.request(
+      key,
+      async (signal) => {
+        const res = await fetch(url, { signal });
+        return res.ok ? ((await res.json()) as LiveSpatialGrid) : null;
+      },
+      (grid, fromCache) => {
+        if (this.destroyed) return;
+        if (fromCache) {
+          if (this.liveGrid !== grid) {
+            this.liveGrid = grid;
+            this.config.onLiveGridChange?.(grid);
+          }
           return;
-        }
-        this.liveGridCache.set(key, grid);
-        if (this.liveGridCache.size > 24) {
-          const oldestKey = this.liveGridCache.keys().next().value;
-          if (oldestKey) this.liveGridCache.delete(oldestKey);
         }
         if (this.getRequiredLiveGridLayer() === grid.layer) {
           this.liveGrid = grid;
           this.config.onLiveGridChange?.(grid);
           this.renderStaticField();
+          this.syncAnimationLoop();
         }
-      })
-      .catch(() => {
-        // Ignore aborts / transient network errors; site-anchored real telemetry remains active
-      });
+      }
+    );
   }
 
   private getZoom(): number {
@@ -443,10 +407,31 @@ export class GoogleMapFieldController {
     return null;
   }
 
+  /** Returns max instantaneous Open-Meteo precipitation (mm/h) across the loaded viewport grid. */
+  private getViewportMaxPrecipMmPerHr(): number {
+    if (this.liveGrid?.layer !== 'rainfall' || !this.liveGrid.live) return 0;
+    let maxMmHr = 0;
+    for (const pt of this.liveGrid.points) {
+      if (typeof pt.precip_mm_per_hr === 'number' && Number.isFinite(pt.precip_mm_per_hr)) {
+        if (pt.precip_mm_per_hr > maxMmHr) maxMmHr = pt.precip_mm_per_hr;
+      }
+    }
+    return maxMmHr;
+  }
+
   private shouldAnimate(): boolean {
     const field = this.getEffectiveFieldLayer();
-    if (field !== null) return true; // All 10 focused overlays have bespoke live effects!
-    return this.config.enabledLayers.wind; // Clean default view keeps subtle ambient wind
+    if (field === 'wind') return true;
+    if (field === 'aqi') return true;
+    if (field === 'rainfall') {
+      // Animate rain streaks ONLY when live viewport precipitation exceeds 0.1 mm/h; otherwise static
+      return this.getViewportMaxPrecipMmPerHr() > 0.1;
+    }
+    if (field === null) {
+      return this.config.enabledLayers.wind;
+    }
+    // All terrestrial/atlas/OSM vector layers render cleanly as static georeferenced overlays
+    return false;
   }
 
   private syncAnimationLoop(): void {
@@ -525,21 +510,6 @@ export class GoogleMapFieldController {
         driftY: (Math.random() - 0.5) * 6,
       });
     }
-
-    // Forest sunlit canopy biosphere motes
-    const forestCount = Math.min(95, Math.max(45, Math.round(75 * areaFactor)));
-    this.forestMotes = [];
-    for (let i = 0; i < forestCount; i++) {
-      this.forestMotes.push({
-        x: Math.random() * this.width,
-        y: Math.random() * this.height,
-        size: 1.8 + Math.random() * 2.8,
-        phase: Math.random() * Math.PI * 2,
-        speed: 0.7 + Math.random() * 1.1,
-        driftX: (Math.random() - 0.5) * 14,
-        driftY: -6 - Math.random() * 10,
-      });
-    }
   }
 
   private renderStaticField(): void {
@@ -547,8 +517,6 @@ export class GoogleMapFieldController {
     if (!ctx || this.width <= 0 || this.height <= 0 || !this.overlay.getProjection()) return;
 
     ctx.clearRect(0, 0, this.width, this.height);
-    this.mineralGlints = [];
-    this.hydratedHexes = [];
 
     const field = this.getEffectiveFieldLayer();
     const zoom = this.getZoom();
@@ -568,10 +536,10 @@ export class GoogleMapFieldController {
         this.drawContinuousRasterField(
           ctx,
           (lat, lon) =>
-            clamp01((sampleAqiField(lat, lon, this.config.profile, zoom, this.liveGrid) - 12) / 145),
+            normalizeEaqi(sampleAqiField(lat, lon, this.config.profile, zoom, this.liveGrid)),
           AQI_COLOR_STOPS,
           this.config.fieldOpacity * 0.64,
-          [0.24, 0.46, 0.66, 0.84],
+          [20 / 120, 40 / 120, 60 / 120, 80 / 120, 100 / 120],
           'rgba(255,255,255,0.68)'
         );
         this.drawLiveStationReadouts(ctx, 'aqi');
@@ -600,6 +568,7 @@ export class GoogleMapFieldController {
           true
         );
         this.drawMaharashtraBoundaryOutline(ctx);
+        this.drawLiveStationReadouts(ctx, 'rainfall');
         break;
 
       case 'groundwater':
@@ -630,13 +599,17 @@ export class GoogleMapFieldController {
           0.14,
           true
         );
-        this.drawGeologicalHachuresAndCollectGlints(ctx);
+        this.drawGeologicalHachures(ctx);
         this.drawMaharashtraBoundaryOutline(ctx);
         this.drawRealMineralDepositSites(ctx);
         break;
 
       case 'soil':
         this.drawSoilHexChoropleth(ctx);
+        if (this.config.showSoilMoisture) {
+          this.drawSoilMoistureOverlay(ctx);
+          this.drawLiveStationReadouts(ctx, 'soil');
+        }
         this.drawMaharashtraBoundaryOutline(ctx);
         break;
 
@@ -657,18 +630,8 @@ export class GoogleMapFieldController {
         break;
 
       case 'forest':
-        this.drawContinuousRasterField(
-          ctx,
-          (lat, lon) =>
-            sampleRealTerrestrialField('forest', lat, lon, this.config.profile, this.liveGrid),
-          FOREST_COLOR_STOPS,
-          this.config.fieldOpacity * 0.66,
-          [0.32, 0.58, 0.8],
-          'rgba(20,83,45,0.52)',
-          0.12,
-          true
-        );
-        this.drawForestCanopyCrowns(ctx);
+        // Real OSM forest/park/protected_area polygons + reserve point locations ONLY (no synthetic blobs/Ghats strip)
+        this.drawRealOsmForestPolygons(ctx);
         this.drawMaharashtraBoundaryOutline(ctx);
         this.drawRealForestReserves(ctx);
         break;
@@ -882,8 +845,11 @@ export class GoogleMapFieldController {
     return true;
   }
 
-  /** Renders real live 16-point Open-Meteo station measurements directly on the map for AQI & Wind. */
-  private drawLiveStationReadouts(ctx: CanvasRenderingContext2D, mode: 'aqi' | 'wind'): void {
+  /** Renders live 16-point Open-Meteo station measurements directly on the map for AQI, Wind, Rainfall (mm/h), & Soil Moisture. */
+  private drawLiveStationReadouts(
+    ctx: CanvasRenderingContext2D,
+    mode: 'aqi' | 'wind' | 'rainfall' | 'soil'
+  ): void {
     const grid = this.liveGrid;
     if (!grid || grid.layer !== mode || !grid.live) return;
 
@@ -898,11 +864,19 @@ export class GoogleMapFieldController {
       let color = '#0284c7';
       if (mode === 'aqi' && pt.eaqi !== null && pt.eaqi !== undefined) {
         label = `EAQI ${Math.round(pt.eaqi)}`;
-        const [r, g, b] = interpolateColorRamp(AQI_COLOR_STOPS, clamp01((pt.eaqi - 12) / 145));
+        const [r, g, b] = interpolateColorRamp(AQI_COLOR_STOPS, normalizeEaqi(pt.eaqi));
         color = `rgb(${r},${g},${b})`;
       } else if (mode === 'wind' && pt.wind_speed_kmh !== null && pt.wind_speed_kmh !== undefined) {
         label = `${Math.round(pt.wind_speed_kmh)} km/h`;
         const [r, g, b] = interpolateColorRamp(WIND_COLOR_STOPS, clamp01(pt.wind_speed_kmh / 36));
+        color = `rgb(${r},${g},${b})`;
+      } else if (mode === 'rainfall' && pt.precip_mm_per_hr !== null && pt.precip_mm_per_hr !== undefined) {
+        label = `Now: ${pt.precip_mm_per_hr.toFixed(1)} mm/h`;
+        color = pt.precip_mm_per_hr > 0.1 ? '#1d4ed8' : '#475569';
+      } else if (mode === 'soil' && pt.soil_moisture !== null && pt.soil_moisture !== undefined) {
+        if (!isPointInMaharashtra(pt.lat, pt.lon)) continue;
+        label = `${pt.soil_moisture.toFixed(2)} m³/m³`;
+        const [r, g, b] = interpolateColorRamp(SOIL_MOISTURE_COLOR_STOPS, clamp01(pt.soil_moisture / 0.45));
         color = `rgb(${r},${g},${b})`;
       }
       if (!label) continue;
@@ -982,17 +956,6 @@ export class GoogleMapFieldController {
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1.8;
       ctx.stroke();
-
-      // Crystalline glint right on real deposit center
-      if (this.mineralGlints.length < 48) {
-        this.mineralGlints.push({
-          x: pt.x,
-          y: pt.y,
-          phase: (i * 0.9) % (Math.PI * 2),
-          period: 2.1 + (i % 4) * 0.45,
-          size: dep.tier === 'major' ? 10 : 7,
-        });
-      }
 
       const shortSite = dep.name.split('–')[0].split(' ')[0];
       this.drawCartographicBadge(ctx, pt.x, pt.y, `${dep.commodity} · ${shortSite}`, color, placed);
@@ -1093,11 +1056,11 @@ export class GoogleMapFieldController {
     ctx.restore();
   }
 
-  private drawGeologicalHachuresAndCollectGlints(ctx: CanvasRenderingContext2D): void {
+  private drawGeologicalHachures(ctx: CanvasRenderingContext2D): void {
     ctx.save();
     ctx.strokeStyle = 'rgba(124, 45, 18, 0.30)';
     ctx.lineWidth = 1.15;
-    this.forEachWorldGridPoint(26, (lat, lon, x, y, ix, iy) => {
+    this.forEachWorldGridPoint(26, (lat, lon, x, y) => {
       const v = sampleRealTerrestrialField('minerals', lat, lon, this.config.profile, this.liveGrid);
       if (v !== null && v > 0.42) {
         ctx.beginPath();
@@ -1108,41 +1071,30 @@ export class GoogleMapFieldController {
           ctx.lineTo(x + 4, y + 4);
         }
         ctx.stroke();
-
-        const earthHash = Math.abs((ix * 73856093) ^ (iy * 19349663)) % 9;
-        if (v > 0.72 && earthHash === 0 && this.mineralGlints.length < 36) {
-          this.mineralGlints.push({
-            x,
-            y,
-            phase: ((ix * 0.7 + iy * 1.1) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2),
-            period: 2.2 + (Math.abs(ix + iy) % 5) * 0.42,
-            size: 5 + (v - 0.7) * 12,
-          });
-        }
       }
     });
-
-    // Also place crystalline glints on mapped local mineral pins
-    for (const m of this.config.profile.markers) {
-      if (m.layer === 'minerals') {
-        const pt = this.latLngToContainerPixel(m.lat, m.lon);
-        if (pt) {
-          this.mineralGlints.push({
-            x: pt.x,
-            y: pt.y,
-            phase: 0,
-            period: 1.9,
-            size: 11,
-          });
-        }
-      }
-    }
     ctx.restore();
+  }
+
+  /** Separate toggleable Open-Meteo 0–1 cm live soil moisture raster overlay (never blended into taxonomy colors). */
+  private drawSoilMoistureOverlay(ctx: CanvasRenderingContext2D): void {
+    this.drawContinuousRasterField(
+      ctx,
+      (lat, lon) => {
+        const sm = sampleSoilMoistureField(lat, lon, this.config.profile, this.liveGrid);
+        return sm !== null ? clamp01(sm / 0.45) : null;
+      },
+      SOIL_MOISTURE_COLOR_STOPS,
+      this.config.fieldOpacity * 0.52,
+      [0.22, 0.45, 0.68, 0.88],
+      'rgba(3, 105, 161, 0.58)',
+      0,
+      true
+    );
   }
 
   private drawSoilHexChoropleth(ctx: CanvasRenderingContext2D): void {
     if (!this.viewBounds || this.width <= 0) return;
-    const moisture = this.config.profile.layers.soil.value?.moisture_m3_m3 ?? 0.25;
 
     // Earth-fixed Mercator axial hex grid snapped to power-of-two geographic LOD (strictly land-clipped)
     const rDeg = this.getWorldGridStepDeg(26);
@@ -1174,7 +1126,7 @@ export class GoogleMapFieldController {
           continue;
         }
 
-        const t = sampleRealTerrestrialField('soil', lat, lon, this.config.profile, this.liveGrid);
+        const t = sampleRealTerrestrialField('soil', lat, lon, this.config.profile, null);
         if (t === null) continue; // Strict Maharashtra land mask — zero Arabian Sea hexes!
 
         const [r, g, b] = interpolateColorRamp(SOIL_COLOR_STOPS, t);
@@ -1212,10 +1164,6 @@ export class GoogleMapFieldController {
             ctx.fill();
           }
         }
-
-        if (t > 0.48 && moisture > 0.14 && this.hydratedHexes.length < 220) {
-          this.hydratedHexes.push({ x: pt.x, y: pt.y, rPx: rPx - 1.4, lat, lon, t });
-        }
       }
     }
     ctx.restore();
@@ -1240,39 +1188,64 @@ export class GoogleMapFieldController {
     ctx.restore();
   }
 
-  private drawForestCanopyCrowns(ctx: CanvasRenderingContext2D): void {
+  /** Renders real OSM forest, woodland, park, and protected_area polygons from Overpass `out geom`. */
+  private drawRealOsmForestPolygons(ctx: CanvasRenderingContext2D): void {
+    const forestFeatures = this.config.profile.layers.forest.value?.features ?? [];
+    const fallbackMarkers = this.config.profile.markers.filter((m) => m.layer === 'forest');
+    const items = forestFeatures.length > 0 ? forestFeatures : fallbackMarkers;
+    if (items.length === 0) return;
+
     ctx.save();
-    this.forEachWorldGridPoint(36, (lat, lon, x, y, ix, iy) => {
-      const v = sampleRealTerrestrialField('forest', lat, lon, this.config.profile, this.liveGrid);
-      if (v !== null && v > 0.5) {
-        const jitterX = ((((ix * 13 + iy * 7) % 11) + 11) % 11) - 5;
-        const jitterY = ((((ix * 5 + iy * 17) % 11) + 11) % 11) - 5;
-        const radius = 5 + (v - 0.5) * 18;
-        ctx.fillStyle = `rgba(21, 128, 61, ${(0.18 + (v - 0.5) * 0.38).toFixed(2)})`;
-        ctx.strokeStyle = 'rgba(20, 83, 45, 0.36)';
-        ctx.lineWidth = 1;
+    const placed: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    for (const f of items) {
+      const isProtected = f.category === 'protected_area';
+      if (f.geometry && f.geometry.length >= 3) {
+        const pts = f.geometry
+          .map(([lat, lon]) => this.latLngToContainerPixel(lat, lon))
+          .filter((p): p is { x: number; y: number } => p !== null);
+        if (pts.length >= 3) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.closePath();
+          ctx.fillStyle = isProtected
+            ? `rgba(20, 83, 45, ${(this.config.fieldOpacity * 0.44).toFixed(2)})`
+            : `rgba(21, 128, 61, ${(this.config.fieldOpacity * 0.36).toFixed(2)})`;
+          ctx.fill();
+          ctx.strokeStyle = isProtected ? 'rgba(20, 83, 45, 0.85)' : 'rgba(21, 128, 61, 0.78)';
+          ctx.lineWidth = isProtected ? 2 : 1.5;
+          ctx.stroke();
+        }
+      }
+
+      const pt = this.latLngToContainerPixel(f.lat, f.lon);
+      if (pt) {
+        ctx.fillStyle = isProtected ? '#14532d' : '#15803d';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.arc(x + jitterX, y + jitterY, radius, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
+        if (!f.unnamed) {
+          this.drawCartographicBadge(ctx, pt.x, pt.y, f.name, '#15803d', placed);
+        }
       }
-    });
+    }
     ctx.restore();
   }
 
   private drawWatershedCorridors(ctx: CanvasRenderingContext2D, intensity: number): void {
-    const center = this.latLngToContainerPixel(
-      this.config.profile.place.lat,
-      this.config.profile.place.lon
-    );
-    const waterMarkers = this.config.profile.markers.filter((m) => m.layer === 'surface_water');
+    const waterFeatures = this.config.profile.layers.surface_water.value?.features ?? [];
+    const fallbackMarkers = this.config.profile.markers.filter((m) => m.layer === 'surface_water');
+    const items = waterFeatures.length > 0 ? waterFeatures : fallbackMarkers;
 
     ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
 
     // 1. Real Major Maharashtra River Polylines (Godavari, Bhima, Krishna, Tapi, Wardha, Wainganga)
     if (intensity > 0.7) {
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
       for (const river of MH_MAJOR_RIVERS) {
         const pts = river.coords
           .map(([lat, lon]) => this.latLngToContainerPixel(lat, lon))
@@ -1294,20 +1267,12 @@ export class GoogleMapFieldController {
         ctx.stroke();
       }
 
-      // 2. Real Major WRD Maharashtra Reservoirs & Dams
+      // 2. Real Major WRD Maharashtra Reservoirs & Dams (point locations)
       const placed: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
       for (const wb of MH_WATER_BODIES) {
         const pt = this.latLngToContainerPixel(wb.lat, wb.lon);
         if (!pt) continue;
         if (pt.x < -30 || pt.x > this.width + 30 || pt.y < -30 || pt.y > this.height + 30) continue;
-
-        const grad = ctx.createRadialGradient(pt.x, pt.y, 3, pt.x, pt.y, 44);
-        grad.addColorStop(0, 'rgba(2, 132, 199, 0.42)');
-        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 44, 0, Math.PI * 2);
-        ctx.fill();
 
         ctx.fillStyle = '#0369a1';
         ctx.strokeStyle = '#ffffff';
@@ -1322,40 +1287,48 @@ export class GoogleMapFieldController {
       }
     }
 
-    // 3. Live OSM mapped surface water features near the active target site
-    if (center) {
-      for (const m of waterMarkers) {
-        const pt = this.latLngToContainerPixel(m.lat, m.lon);
-        if (!pt) continue;
-
-        const grad = ctx.createRadialGradient(pt.x, pt.y, 4, pt.x, pt.y, 82);
-        grad.addColorStop(0, `rgba(2, 132, 199, ${(0.38 * intensity).toFixed(2)})`);
-        grad.addColorStop(0.5, `rgba(56, 189, 248, ${(0.18 * intensity).toFixed(2)})`);
-        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 82, 0, Math.PI * 2);
-        ctx.fill();
-
-        const mx = (center.x + pt.x) * 0.5 + (pt.y - center.y) * 0.14;
-        const my = (center.y + pt.y) * 0.5 - (pt.x - center.x) * 0.14;
-
-        ctx.strokeStyle = `rgba(56, 189, 248, ${(0.28 * intensity).toFixed(2)})`;
-        ctx.lineWidth = 8;
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.moveTo(center.x, center.y);
-        ctx.quadraticCurveTo(mx, my, pt.x, pt.y);
-        ctx.stroke();
-
-        ctx.strokeStyle = `rgba(3, 105, 161, ${(0.72 * intensity).toFixed(2)})`;
-        ctx.lineWidth = 2.2;
-        ctx.setLineDash([7, 5]);
-        ctx.beginPath();
-        ctx.moveTo(center.x, center.y);
-        ctx.quadraticCurveTo(mx, my, pt.x, pt.y);
-        ctx.stroke();
+    // 3. Real OSM mapped surface-water polylines (rivers/streams/canals) and polygons (lakes/wetlands/reservoirs)
+    // Zero synthetic cursor-to-pin Bezier curves.
+    for (const item of items) {
+      const isPolygonCat =
+        item.category === 'lake_wetland' || item.category === 'dam_reservoir';
+      if (item.geometry && item.geometry.length >= 2) {
+        const pts = item.geometry
+          .map(([lat, lon]) => this.latLngToContainerPixel(lat, lon))
+          .filter((p): p is { x: number; y: number } => p !== null);
+        if (pts.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          if (isPolygonCat && pts.length >= 3) {
+            ctx.closePath();
+            ctx.fillStyle = `rgba(14, 165, 233, ${(0.34 * intensity).toFixed(2)})`;
+            ctx.fill();
+            ctx.strokeStyle = `rgba(3, 105, 161, ${(0.88 * intensity).toFixed(2)})`;
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+          } else {
+            ctx.strokeStyle = `rgba(56, 189, 248, ${(0.36 * intensity).toFixed(2)})`;
+            ctx.lineWidth = 6;
+            ctx.stroke();
+            ctx.strokeStyle = `rgba(2, 132, 199, ${(0.92 * intensity).toFixed(2)})`;
+            ctx.lineWidth = 2.4;
+            ctx.stroke();
+          }
+          continue;
+        }
       }
+
+      // Point/node OSM water feature
+      const pt = this.latLngToContainerPixel(item.lat, item.lon);
+      if (!pt) continue;
+      ctx.fillStyle = '#0284c7';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
     ctx.restore();
   }
@@ -1365,14 +1338,18 @@ export class GoogleMapFieldController {
       this.config.profile.place.lat,
       this.config.profile.place.lon
     );
-    if (!center) return;
-    const infraMarkers = this.config.profile.markers.filter((m) => m.layer === 'infra');
+    const infraFeatures = this.config.profile.layers.infra.value?.features ?? [];
+    const fallbackMarkers = this.config.profile.markers.filter((m) => m.layer === 'infra');
+    const items = infraFeatures.length > 0 ? infraFeatures : fallbackMarkers;
 
     ctx.save();
-    // Calibrated geographic proximity range rings (1 km, 2 km, 4 km) locked to real earth scale
-    if (intensity > 0.7) {
-      ctx.strokeStyle = 'rgba(79, 70, 229, 0.24)';
-      ctx.lineWidth = 1.1;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Calibrated geographic proximity range rings (1 km, 2 km, 4 km) locked to earth scale
+    if (center && intensity > 0.7) {
+      ctx.strokeStyle = 'rgba(79, 70, 229, 0.20)';
+      ctx.lineWidth = 1.05;
       ctx.setLineDash([3, 6]);
       const cosLat = Math.max(0.1, Math.cos((this.config.profile.place.lat * Math.PI) / 180));
       for (const km of [1, 2, 4]) {
@@ -1387,28 +1364,59 @@ export class GoogleMapFieldController {
         ctx.arc(center.x, center.y, rPx, 0, Math.PI * 2);
         ctx.stroke();
       }
+      ctx.setLineDash([]);
     }
 
-    for (const m of infraMarkers) {
-      const pt = this.latLngToContainerPixel(m.lat, m.lon);
+    // Real OSM mapped infrastructure geometries (highways, railways, industrial zones, hospitals, substations)
+    // Zero synthetic cursor-to-pin Bezier corridors.
+    const INFRA_COLOR: Record<string, string> = {
+      highway: '#4f46e5',
+      railway: '#0f172a',
+      hospital: '#dc2626',
+      substation: '#d97706',
+      industrial: '#7c3aed',
+    };
+
+    for (const item of items) {
+      const color = INFRA_COLOR[item.category] ?? '#4f46e5';
+      const isArea = item.category === 'industrial' || item.category === 'hospital' || item.category === 'substation';
+      if (item.geometry && item.geometry.length >= 2) {
+        const pts = item.geometry
+          .map(([lat, lon]) => this.latLngToContainerPixel(lat, lon))
+          .filter((p): p is { x: number; y: number } => p !== null);
+        if (pts.length >= 2) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          if (isArea && pts.length >= 3) {
+            ctx.closePath();
+            ctx.fillStyle = `${color}28`;
+            ctx.fill();
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          } else {
+            ctx.strokeStyle = `${color}38`;
+            ctx.lineWidth = 5.5;
+            ctx.stroke();
+            ctx.strokeStyle = color;
+            ctx.lineWidth = item.category === 'railway' ? 2.2 : 2.5;
+            if (item.category === 'railway') ctx.setLineDash([6, 4]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+          continue;
+        }
+      }
+
+      const pt = this.latLngToContainerPixel(item.lat, item.lon);
       if (!pt) continue;
-      const mx = (center.x + pt.x) * 0.5 - (pt.y - center.y) * 0.12;
-      const my = (center.y + pt.y) * 0.5 + (pt.x - center.x) * 0.12;
-
-      ctx.strokeStyle = `rgba(79, 70, 229, ${(0.20 * intensity).toFixed(2)})`;
-      ctx.lineWidth = 8;
-      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.moveTo(center.x, center.y);
-      ctx.quadraticCurveTo(mx, my, pt.x, pt.y);
-      ctx.stroke();
-
-      ctx.strokeStyle = `rgba(67, 56, 202, ${(0.78 * intensity).toFixed(2)})`;
-      ctx.lineWidth = 1.85;
-      ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      ctx.moveTo(center.x, center.y);
-      ctx.quadraticCurveTo(mx, my, pt.x, pt.y);
+      ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
     }
     ctx.restore();
@@ -1450,28 +1458,16 @@ export class GoogleMapFieldController {
       this.animateWindStreamlines(ctx, dt, timeSec, zoom, field === 'wind');
     } else if (field === 'aqi') {
       this.animateAqiParticulates(ctx, dt, timeSec, zoom);
-    } else if (field === 'rainfall') {
-      this.animateMonsoonRadarAndRain(ctx, dt, timeSec);
-    } else if (field === 'groundwater') {
-      this.animateAquiferSonar(ctx, timeSec);
-    } else if (field === 'minerals') {
-      this.animateMineralGlintsAndScan(ctx, timeSec);
-    } else if (field === 'soil') {
-      this.animateSoilCapillaryWave(ctx, timeSec);
-    } else if (field === 'crops') {
-      this.animateHarvestBreezeWave(ctx, timeSec);
-    } else if (field === 'forest') {
-      this.animateForestBiosphereMotes(ctx, dt, timeSec);
-    } else if (field === 'surface_water') {
-      this.animateWatershedFlowAndRipples(ctx, timeSec);
-    } else if (field === 'infra') {
-      this.animateInfraTelemetryPulses(ctx, timeSec);
+    } else if (field === 'rainfall' && this.getViewportMaxPrecipMmPerHr() > 0.1) {
+      this.animateMonsoonRadarAndRain(ctx, dt);
+    } else {
+      ctx.clearRect(0, 0, this.width, this.height);
     }
 
     this.rafId = window.requestAnimationFrame(this.animate);
   };
 
-  /** 1. WIND: Aerodynamic luminous ribbon gust wakes with bright leading head sparkles */
+  /** 1. WIND: Streamlines driven purely by bilinear Open-Meteo 10m wind vectors */
   private animateWindStreamlines(
     ctx: CanvasRenderingContext2D,
     dt: number,
@@ -1520,28 +1516,27 @@ export class GoogleMapFieldController {
 
       const lifeAlpha = Math.sin((p.age / p.maxAge) * Math.PI);
       const [r, g, b] = interpolateColorRamp(WIND_COLOR_STOPS, p.speedNorm);
-      const boost = vec.gustFactor > 0.62 ? 1.4 : 1.0;
-      const alpha = (isSoloWind ? 0.88 : 0.46) * lifeAlpha * boost;
+      const boost = vec.gustFactor > 0.62 ? 1.3 : 1.0;
+      const alpha = (isSoloWind ? 0.86 : 0.44) * lifeAlpha * boost;
 
-      ctx.strokeStyle = `rgba(${r},${g},${b},${Math.min(0.96, alpha).toFixed(2)})`;
-      ctx.lineWidth = (isSoloWind ? 2.2 : 1.45) + vec.gustFactor * (isSoloWind ? 1.5 : 0.6);
+      ctx.strokeStyle = `rgba(${r},${g},${b},${Math.min(0.94, alpha).toFixed(2)})`;
+      ctx.lineWidth = (isSoloWind ? 2.1 : 1.4) + vec.gustFactor * (isSoloWind ? 1.2 : 0.5);
       ctx.beginPath();
       ctx.moveTo(p.px, p.py);
       ctx.lineTo(p.x, p.y);
       ctx.stroke();
 
-      // Bright aerodynamic tip dot on gusty streamlines when soloed
       if (isSoloWind && vec.gustFactor > 0.55 && lifeAlpha > 0.4) {
-        ctx.fillStyle = `rgba(255,255,255,${(lifeAlpha * 0.72).toFixed(2)})`;
+        ctx.fillStyle = `rgba(255,255,255,${(lifeAlpha * 0.68).toFixed(2)})`;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 1.4, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, 1.35, 0, Math.PI * 2);
         ctx.fill();
       }
     }
     ctx.restore();
   }
 
-  /** 2. AQI: Drifting wind-advected PM2.5 particulate motes + thermal emitter breathing halos */
+  /** 2. AQI: Subtle wind-drifting CAMS haze motes (no fabricated red/green emitter/sink halos) */
   private animateAqiParticulates(
     ctx: CanvasRenderingContext2D,
     dt: number,
@@ -1556,35 +1551,9 @@ export class GoogleMapFieldController {
     const vy = -Math.cos(travelRad);
 
     ctx.save();
-    // Subtle breathing hotspot halos on highway/industrial emitters & fresh-air forest sinks
-    for (const m of this.config.profile.markers) {
-      const isEmitter =
-        m.layer === 'infra' && (m.category === 'highway' || m.category === 'industrial');
-      const isSink = m.layer === 'forest';
-      if (!isEmitter && !isSink) continue;
-
-      const pt = this.latLngToContainerPixel(m.lat, m.lon);
-      if (!pt) continue;
-      const pulse = 0.5 + 0.5 * Math.sin(timeSec * 1.9 + pt.x * 0.02);
-      const r = 24 + pulse * 26;
-      const grad = ctx.createRadialGradient(pt.x, pt.y, 2, pt.x, pt.y, r);
-      if (isEmitter) {
-        grad.addColorStop(0, `rgba(220, 38, 38, ${(0.34 * (1 - pulse * 0.35)).toFixed(2)})`);
-        grad.addColorStop(1, 'rgba(249, 115, 22, 0)');
-      } else {
-        grad.addColorStop(0, `rgba(22, 163, 74, ${(0.30 * (1 - pulse * 0.35)).toFixed(2)})`);
-        grad.addColorStop(1, 'rgba(34, 197, 94, 0)');
-      }
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Drifting particulate haze motes colored by local EAQI value
     for (const mote of this.aqiMotes) {
-      mote.x += (vx * mote.speed + Math.sin(timeSec + mote.phase) * 5) * dt;
-      mote.y += (vy * mote.speed + Math.cos(timeSec * 0.8 + mote.phase) * 5) * dt;
+      mote.x += (vx * mote.speed + Math.sin(timeSec + mote.phase) * 4) * dt;
+      mote.y += (vy * mote.speed + Math.cos(timeSec * 0.8 + mote.phase) * 4) * dt;
 
       if (mote.x < -10) mote.x = this.width + 10;
       if (mote.x > this.width + 10) mote.x = -10;
@@ -1595,80 +1564,28 @@ export class GoogleMapFieldController {
       const localAqi = ll
         ? sampleAqiField(ll.lat, ll.lng, this.config.profile, zoom, this.liveGrid)
         : (this.config.profile.layers.aqi.value?.eaqi ?? 65);
-      const [r, g, b] = interpolateColorRamp(AQI_COLOR_STOPS, clamp01((localAqi - 12) / 145));
+      const [r, g, b] = interpolateColorRamp(AQI_COLOR_STOPS, normalizeEaqi(localAqi));
       const twinkle = 0.45 + 0.45 * Math.sin(timeSec * 2.2 + mote.phase);
 
-      // Soft particulate halo
-      ctx.fillStyle = `rgba(${r},${g},${b},${(twinkle * 0.36).toFixed(2)})`;
+      ctx.fillStyle = `rgba(${r},${g},${b},${(twinkle * 0.32).toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(mote.x, mote.y, mote.size * 2.4, 0, Math.PI * 2);
+      ctx.arc(mote.x, mote.y, mote.size * 2.2, 0, Math.PI * 2);
       ctx.fill();
 
-      // Crisp particulate core
-      ctx.fillStyle = `rgba(255,255,255,${(twinkle * 0.82).toFixed(2)})`;
+      ctx.fillStyle = `rgba(255,255,255,${(twinkle * 0.72).toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(mote.x, mote.y, mote.size * 0.7, 0, Math.PI * 2);
+      ctx.arc(mote.x, mote.y, mote.size * 0.65, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
   }
 
-  /** 3. RAINFALL: Rotating Doppler weather radar sweep + wind-slanted monsoon rain + splash rings */
-  private animateMonsoonRadarAndRain(
-    ctx: CanvasRenderingContext2D,
-    dt: number,
-    timeSec: number
-  ): void {
+  /** 3. RAINFALL: Live precipitation streaks ONLY when viewport Open-Meteo precip > 0.1 mm/h (no Doppler sweep) */
+  private animateMonsoonRadarAndRain(ctx: CanvasRenderingContext2D, dt: number): void {
     ctx.clearRect(0, 0, this.width, this.height);
-
-    const center = this.latLngToContainerPixel(
-      this.config.profile.place.lat,
-      this.config.profile.place.lon
-    );
+    if (this.getViewportMaxPrecipMmPerHr() <= 0.1) return;
 
     ctx.save();
-    // Rotating Doppler radar sweep wedge around target station
-    if (center) {
-      const radarRadius = Math.min(this.width, this.height) * 0.46;
-      const sweepAngle = (timeSec * 0.85) % (Math.PI * 2);
-
-      // Faint radar range rings
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-      ctx.lineWidth = 1;
-      for (const f of [0.33, 0.66, 1]) {
-        ctx.beginPath();
-        ctx.arc(center.x, center.y, radarRadius * f, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Glowing trailing sweep fan
-      const steps = 10;
-      const fanWidth = 0.68;
-      for (let i = 0; i < steps; i++) {
-        const a0 = sweepAngle - (fanWidth * (i + 1)) / steps;
-        const a1 = sweepAngle - (fanWidth * i) / steps;
-        const alpha = (1 - i / steps) * 0.22;
-        ctx.fillStyle = `rgba(96, 165, 250, ${alpha.toFixed(3)})`;
-        ctx.beginPath();
-        ctx.moveTo(center.x, center.y);
-        ctx.arc(center.x, center.y, radarRadius, a0, a1);
-        ctx.closePath();
-        ctx.fill();
-      }
-
-      // Leading radar beam
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(center.x, center.y);
-      ctx.lineTo(
-        center.x + Math.cos(sweepAngle) * radarRadius,
-        center.y + Math.sin(sweepAngle) * radarRadius
-      );
-      ctx.stroke();
-    }
-
-    // Slanted falling monsoon rain streaks angled by live wind speed
     const windSpeed = this.config.profile.layers.wind.value?.speed_10m_kmh ?? 10;
     const slantX = Math.min(0.45, 0.14 + windSpeed * 0.012);
     ctx.lineCap = 'round';
@@ -1689,7 +1606,6 @@ export class GoogleMapFieldController {
       ctx.stroke();
     }
 
-    // Expanding raindrop splash ripples
     for (const sp of this.rainSplashes) {
       sp.age += dt;
       if (sp.age >= sp.maxAge) {
@@ -1708,331 +1624,4 @@ export class GoogleMapFieldController {
     ctx.restore();
   }
 
-  /** 4. GROUNDWATER: Subsurface piezometric sonar rings & pulsing recharge percolation nodes */
-  private animateAquiferSonar(ctx: CanvasRenderingContext2D, timeSec: number): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    const sources: Array<{ x: number; y: number; strong: boolean }> = [];
-    const center = this.latLngToContainerPixel(
-      this.config.profile.place.lat,
-      this.config.profile.place.lon
-    );
-    if (center) sources.push({ x: center.x, y: center.y, strong: true });
-
-    for (const m of this.config.profile.markers) {
-      if (m.layer === 'groundwater' || m.layer === 'surface_water') {
-        const pt = this.latLngToContainerPixel(m.lat, m.lon);
-        if (pt) sources.push({ x: pt.x, y: pt.y, strong: m.layer === 'groundwater' });
-      }
-    }
-
-    ctx.save();
-    for (let i = 0; i < sources.length; i++) {
-      const s = sources[i];
-      for (let ring = 0; ring < 2; ring++) {
-        const phase = (timeSec * 0.36 + i * 0.27 + ring * 0.5) % 1;
-        const maxR = s.strong ? 115 : 74;
-        const r = 10 + phase * maxR;
-        const alpha = (1 - phase) * (s.strong ? 0.65 : 0.45);
-
-        ctx.strokeStyle = `rgba(13, 148, 136, ${alpha.toFixed(2)})`;
-        ctx.lineWidth = s.strong ? 2.1 : 1.5;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Soft percolation core glow
-      const glow = 0.55 + 0.45 * Math.sin(timeSec * 2.4 + i);
-      ctx.fillStyle = `rgba(45, 212, 191, ${(glow * 0.42).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, 10 + glow * 4, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  /** 5. MINERALS: Diagonal geological seismic scanline + shimmering 4-point crystalline ore glints */
-  private animateMineralGlintsAndScan(ctx: CanvasRenderingContext2D, timeSec: number): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    ctx.save();
-    // Slow NW-SE geological survey scan ribbon
-    const diagLen = this.width + this.height;
-    const scanPos = ((timeSec * 85) % (diagLen + 260)) - 130;
-    const grad = ctx.createLinearGradient(scanPos - 70, 0, scanPos + 70, 140);
-    grad.addColorStop(0, 'rgba(251, 191, 36, 0)');
-    grad.addColorStop(0.5, 'rgba(254, 243, 199, 0.24)');
-    grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = 46;
-    ctx.beginPath();
-    ctx.moveTo(scanPos, -40);
-    ctx.lineTo(scanPos - this.height * 0.65, this.height + 40);
-    ctx.stroke();
-
-    // Crisp 4-point crystalline mineral glints along high-grade seams
-    for (const g of this.mineralGlints) {
-      const wave = Math.sin((timeSec / g.period) * Math.PI * 2 + g.phase);
-      if (wave <= 0.15) continue;
-      const intensity = (wave - 0.15) / 0.85;
-      const len = g.size * (0.55 + 0.65 * intensity);
-
-      ctx.save();
-      ctx.translate(g.x, g.y);
-      ctx.strokeStyle = `rgba(255, 251, 235, ${(intensity * 0.92).toFixed(2)})`;
-      ctx.lineWidth = 1.6;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(-len, 0);
-      ctx.lineTo(len, 0);
-      ctx.moveTo(0, -len);
-      ctx.lineTo(0, len);
-      ctx.stroke();
-
-      ctx.fillStyle = `rgba(251, 191, 36, ${(intensity * 0.85).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(0, 0, 2.2 * intensity + 1, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    ctx.restore();
-  }
-
-  /** 6. SOIL: Living turquoise capillary moisture wave rippling gently across hydrated earth-locked hex cells */
-  private animateSoilCapillaryWave(ctx: CanvasRenderingContext2D, timeSec: number): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-    if (this.hydratedHexes.length === 0) return;
-
-    ctx.save();
-    for (const cell of this.hydratedHexes) {
-      // Wave phase anchored to earth coordinates (lon, lat) so wave stays coherent across zooms
-      const wave =
-        Math.sin(cell.lon * 48 + cell.lat * 36 - timeSec * 1.9) * 0.5 + 0.5;
-      if (wave < 0.42) continue;
-      const strength = (wave - 0.42) / 0.58;
-
-      ctx.beginPath();
-      for (let i = 0; i < 6; i++) {
-        const a = (Math.PI / 3) * i;
-        const vx = cell.x + cell.rPx * Math.cos(a);
-        const vy = cell.y + cell.rPx * Math.sin(a);
-        if (i === 0) ctx.moveTo(vx, vy);
-        else ctx.lineTo(vx, vy);
-      }
-      ctx.closePath();
-      ctx.strokeStyle = `rgba(56, 189, 248, ${(strength * 0.62).toFixed(2)})`;
-      ctx.lineWidth = 1.7;
-      ctx.stroke();
-
-      ctx.fillStyle = `rgba(224, 242, 254, ${(strength * 0.16).toFixed(2)})`;
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  /** 7. CROPS: Wind-driven sunlit golden-green harvest breeze wave sweeping over terraced fields */
-  private animateHarvestBreezeWave(ctx: CanvasRenderingContext2D, timeSec: number): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    const windDeg = this.config.profile.layers.wind.value?.direction_deg ?? 255;
-    const rad = (((windDeg + 180) % 360) * Math.PI) / 180;
-    const dx = Math.sin(rad);
-    const dy = -Math.cos(rad);
-
-    ctx.save();
-    // Soft rolling sunlit breeze ribbons moving across the agricultural landscape
-    const bandCount = 5;
-    const span = Math.hypot(this.width, this.height);
-    for (let i = 0; i < bandCount; i++) {
-      const progress = ((timeSec * 0.16 + i / bandCount) % 1) * 1.4 - 0.2;
-      const cx = this.width * 0.5 + dx * (progress - 0.5) * span;
-      const cy = this.height * 0.5 + dy * (progress - 0.5) * span;
-      const perpX = -dy * span * 0.7;
-      const perpY = dx * span * 0.7;
-
-      const grad = ctx.createLinearGradient(
-        cx - dx * 70,
-        cy - dy * 70,
-        cx + dx * 70,
-        cy + dy * 70
-      );
-      grad.addColorStop(0, 'rgba(254, 240, 138, 0)');
-      grad.addColorStop(0.5, 'rgba(254, 249, 195, 0.24)');
-      grad.addColorStop(1, 'rgba(254, 240, 138, 0)');
-
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 95;
-      ctx.beginPath();
-      ctx.moveTo(cx - perpX, cy - perpY);
-      ctx.lineTo(cx + perpX, cy + perpY);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  /** 8. FOREST: Drifting sunlit biosphere motes & gentle breathing oxygen auras on sanctuary pins */
-  private animateForestBiosphereMotes(
-    ctx: CanvasRenderingContext2D,
-    dt: number,
-    timeSec: number
-  ): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    ctx.save();
-    // Breathing emerald oxygen aura around forest & sanctuary markers
-    for (const m of this.config.profile.markers) {
-      if (m.layer !== 'forest') continue;
-      const pt = this.latLngToContainerPixel(m.lat, m.lon);
-      if (!pt) continue;
-      const breath = 0.5 + 0.5 * Math.sin(timeSec * 1.3 + pt.x * 0.01);
-      const r = 34 + breath * 26;
-      const grad = ctx.createRadialGradient(pt.x, pt.y, 4, pt.x, pt.y, r);
-      grad.addColorStop(0, `rgba(74, 222, 128, ${(0.32 * (1 - breath * 0.3)).toFixed(2)})`);
-      grad.addColorStop(1, 'rgba(21, 128, 61, 0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Gently rising sunlit forest pollen/firefly motes
-    for (const mote of this.forestMotes) {
-      mote.x += (Math.sin(timeSec * mote.speed + mote.phase) * 14 + mote.driftX * 0.3) * dt;
-      mote.y += mote.driftY * dt;
-      if (mote.y < -12) {
-        mote.y = this.height + 12;
-        mote.x = Math.random() * this.width;
-      }
-      if (mote.x < -12) mote.x = this.width + 12;
-      if (mote.x > this.width + 12) mote.x = -12;
-
-      const glow = 0.4 + 0.6 * Math.sin(timeSec * 2.4 + mote.phase);
-      ctx.fillStyle = `rgba(187, 247, 208, ${(glow * 0.38).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(mote.x, mote.y, mote.size * 2.4, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = `rgba(254, 249, 195, ${(glow * 0.88).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(mote.x, mote.y, mote.size * 0.72, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  /** 9. SURFACE WATER: Flowing luminous water droplets along corridors + multi-ring water ripples */
-  private animateWatershedFlowAndRipples(ctx: CanvasRenderingContext2D, timeSec: number): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    const center = this.latLngToContainerPixel(
-      this.config.profile.place.lat,
-      this.config.profile.place.lon
-    );
-    const waterMarkers = this.config.profile.markers.filter((m) => m.layer === 'surface_water');
-
-    ctx.save();
-    for (let i = 0; i < waterMarkers.length; i++) {
-      const pt = this.latLngToContainerPixel(waterMarkers[i].lat, waterMarkers[i].lon);
-      if (!pt) continue;
-
-      // Multi-ring concentric water ripples around dams, reservoirs, rivers & lakes
-      for (let ring = 0; ring < 2; ring++) {
-        const phase = (timeSec * 0.42 + i * 0.29 + ring * 0.5) % 1;
-        const radius = 12 + phase * 48;
-        ctx.strokeStyle = `rgba(3, 105, 161, ${((1 - phase) * 0.68).toFixed(2)})`;
-        ctx.lineWidth = 1.9;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Luminous downstream current beads gliding along curved watershed channel
-      if (center) {
-        const mx = (center.x + pt.x) * 0.5 + (pt.y - center.y) * 0.14;
-        const my = (center.y + pt.y) * 0.5 - (pt.x - center.x) * 0.14;
-        for (let b = 0; b < 3; b++) {
-          const t = (timeSec * 0.38 + i * 0.17 + b / 3) % 1;
-          const u = 1 - t;
-          const bx = u * u * center.x + 2 * u * t * mx + t * t * pt.x;
-          const by = u * u * center.y + 2 * u * t * my + t * t * pt.y;
-
-          ctx.fillStyle = 'rgba(14, 165, 233, 0.35)';
-          ctx.beginPath();
-          ctx.arc(bx, by, 6, 0, Math.PI * 2);
-          ctx.fill();
-
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-          ctx.beginPath();
-          ctx.arc(bx, by, 2.4, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
-    ctx.restore();
-  }
-
-  /** 10. INFRA: Traveling civic telemetry comet packets along corridors + hub radar pings */
-  private animateInfraTelemetryPulses(ctx: CanvasRenderingContext2D, timeSec: number): void {
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    const center = this.latLngToContainerPixel(
-      this.config.profile.place.lat,
-      this.config.profile.place.lon
-    );
-    if (!center) return;
-    const infraMarkers = this.config.profile.markers.filter((m) => m.layer === 'infra');
-
-    ctx.save();
-    for (let i = 0; i < infraMarkers.length; i++) {
-      const pt = this.latLngToContainerPixel(infraMarkers[i].lat, infraMarkers[i].lon);
-      if (!pt) continue;
-      const mx = (center.x + pt.x) * 0.5 - (pt.y - center.y) * 0.12;
-      const my = (center.y + pt.y) * 0.5 + (pt.x - center.x) * 0.12;
-
-      // Hub ping ring
-      const ping = (timeSec * 0.65 + i * 0.22) % 1;
-      ctx.strokeStyle = `rgba(99, 102, 241, ${((1 - ping) * 0.65).toFixed(2)})`;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 12 + ping * 28, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Outbound & inbound luminous telemetry comet packets
-      for (let dir = 0; dir < 2; dir++) {
-        const rawT = (timeSec * 0.48 + i * 0.19 + dir * 0.5) % 1;
-        const t = dir === 0 ? rawT : 1 - rawT;
-        const tailT = Math.max(0, Math.min(1, t + (dir === 0 ? -0.09 : 0.09)));
-
-        const posAt = (s: number) => {
-          const u = 1 - s;
-          return {
-            x: u * u * center.x + 2 * u * s * mx + s * s * pt.x,
-            y: u * u * center.y + 2 * u * s * my + s * s * pt.y,
-          };
-        };
-
-        const head = posAt(t);
-        const tail = posAt(tailT);
-
-        const grad = ctx.createLinearGradient(tail.x, tail.y, head.x, head.y);
-        grad.addColorStop(0, 'rgba(99, 102, 241, 0)');
-        grad.addColorStop(1, 'rgba(56, 189, 248, 0.95)');
-
-        ctx.strokeStyle = grad;
-        ctx.lineWidth = 3.2;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(tail.x, tail.y);
-        ctx.lineTo(head.x, head.y);
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(head.x, head.y, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-    ctx.restore();
-  }
 }

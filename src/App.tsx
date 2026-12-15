@@ -9,6 +9,8 @@ import type {
   LiveSpatialGrid,
   MapMarker,
   PlaceCandidate,
+  WmsCapabilitiesResponse,
+  WmsOverlayCapability,
 } from './types/geo';
 import {
   EXTRA_OVERLAYS,
@@ -21,7 +23,7 @@ import {
   LAYER_META,
   QUICK_PICK_LOCATIONS,
 } from './mcp/presets';
-import { getLayerLegendScale } from './mcp/spatialFields';
+import { getLayerLegendScale, sampleLivePrecipMmPerHr } from './mcp/spatialFields';
 import type { DrawnSquareBounds } from './mcp/terrain3d';
 import { InsightsSheet } from './components/InsightsSheet';
 import { LayersSheet } from './components/LayersSheet';
@@ -85,6 +87,8 @@ export default function App() {
   const [selectedApiByLayer, setSelectedApiByLayer] =
     useState<Record<LayerId, string>>(INITIAL_SELECTED_APIS);
   const [showStencil, setShowStencil] = useState(true);
+  const [showSoilMoisture, setShowSoilMoisture] = useState(false);
+  const [wmsCapabilities, setWmsCapabilities] = useState<Record<string, WmsOverlayCapability>>({});
 
   const [customGeoJson, setCustomGeoJson] = useState<GeoJsonFeatureCollection | null>(null);
   const [customGeoInfo, setCustomGeoInfo] = useState<GeoJsonInspection | null>(null);
@@ -99,6 +103,24 @@ export default function App() {
     const onQuotaExceeded = () => setGmpQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  // Probe ISRO Bhuvan WMS GetCapabilities once on mount (cached 24h on server)
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/wms/capabilities')
+      .then((res) => (res.ok ? (res.json() as Promise<WmsCapabilitiesResponse>) : null))
+      .then((data) => {
+        if (!cancelled && data?.overlays) {
+          setWmsCapabilities(data.overlays);
+        }
+      })
+      .catch(() => {
+        // Ignore transient probe error; toggles remain usable unless marked unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const showToast = useCallback((msg: string) => {
@@ -159,10 +181,8 @@ export default function App() {
     async (layerId: LayerId, providerOverride?: string) => {
       const spec = LAYER_OVERLAY_SPECS[layerId];
       const provider = providerOverride ?? selectedApiByLayer[layerId] ?? spec.defaultApiId;
-      const isRawPin = profile.place.short_name.startsWith('Pinned (');
-      const placeArg = isRawPin
-        ? `${profile.place.lat},${profile.place.lon}`
-        : profile.place.short_name;
+      // Always pass exact coordinates so single-layer refreshes never re-geocode the current location.
+      const placeArg = `${profile.place.lat},${profile.place.lon}`;
 
       setLoadingLayerId(layerId);
       showToast(`Fetching ${spec.label} via ${spec.mcpTool}...`);
@@ -202,13 +222,16 @@ export default function App() {
           // Replace map markers for mapped vector layers when live features return
           let updatedMarkers = prev.markers;
           const valObj = freshLayer.value as { features?: FeaturePin[] } | null;
-          if (valObj && Array.isArray(valObj.features) && valObj.features.length > 0) {
-            const newPins: MapMarker[] = valObj.features.slice(0, 8).map((f) => ({
+          if (valObj && Array.isArray(valObj.features)) {
+            const newPins: MapMarker[] = valObj.features.slice(0, 40).map((f) => ({
               layer: layerId,
               name: f.name,
               category: f.category,
               lat: f.lat,
               lon: f.lon,
+              osm_id: f.osm_id,
+              unnamed: f.unnamed,
+              geometry: f.geometry,
             }));
             updatedMarkers = [...prev.markers.filter((m) => m.layer !== layerId), ...newPins];
           }
@@ -231,7 +254,7 @@ export default function App() {
         setLoadingLayerId(null);
       }
     },
-    [profile.place.lat, profile.place.lon, profile.place.short_name, profile.radius_km, selectedApiByLayer, showToast]
+    [profile.place.lat, profile.place.lon, profile.radius_km, selectedApiByLayer, showToast]
   );
 
   const handleChangeLayerApi = useCallback(
@@ -255,9 +278,15 @@ export default function App() {
         LAYER_META.map((m) => [m.id, m.id === layerId])
       ) as Record<LayerId, boolean>;
       setEnabledLayers(onlyOne);
+      // Auto-enable Bhuvan LULC when soloing forest ONLY if GetCapabilities verified it is available
+      if (layerId === 'forest' && wmsCapabilities.bhuvan_lulc_1516?.available === true) {
+        setActiveExtraOverlays((prev) =>
+          prev.bhuvan_lulc_1516 ? prev : { ...prev, bhuvan_lulc_1516: true }
+        );
+      }
       showToast(`Solo overlay: ${LAYER_OVERLAY_SPECS[layerId].label}`);
     },
-    [focusedLayer, showToast]
+    [focusedLayer, showToast, wmsCapabilities]
   );
 
   const handleToggleExtraOverlay = useCallback(
@@ -410,7 +439,7 @@ export default function App() {
           <span>
             Google Maps Platform quota reached. If you are the app owner, visit{' '}
             <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              href="https://developers.google.com/maps/documentation/javascript/error-messages"
               target="_blank"
               rel="noopener noreferrer"
               className="font-semibold text-amber-950 underline hover:text-amber-800"
@@ -425,11 +454,14 @@ export default function App() {
         profile={profile}
         baseMap={baseMap}
         activeExtraOverlays={activeExtraOverlays}
+        wmsCapabilities={wmsCapabilities}
         overlayOpacity={overlayOpacity}
         enabledLayers={enabledLayers}
         focusedLayer={focusedLayer}
         focusedFeature={focusedFeature}
         showStencil={showStencil}
+        showSoilMoisture={showSoilMoisture}
+        liveSpatialGrid={liveSpatialGrid}
         customGeoJson={customGeoJson}
         drawSquareMode={drawSquareMode}
         drawnSquare={drawnSquare}
@@ -516,6 +548,17 @@ export default function App() {
         const isLiveGridActive =
           Boolean(liveSpatialGrid?.live) && liveSpatialGrid?.layer === activeScaleLayer;
 
+        const liveRainMmHr =
+          activeScaleLayer === 'rainfall'
+            ? sampleLivePrecipMmPerHr(profile.place.lat, profile.place.lon, liveSpatialGrid)
+            : null;
+        const forestFeatureCount = profile.layers.forest.value?.features.length ?? 0;
+        const isForestEmpty =
+          activeScaleLayer === 'forest' &&
+          forestFeatureCount === 0 &&
+          (!activeExtraOverlays.bhuvan_lulc_1516 ||
+            wmsCapabilities.bhuvan_lulc_1516?.available === false);
+
         return (
           <div className="pointer-events-auto absolute bottom-11 left-4 z-[850] hidden w-[364px] flex-col gap-2 rounded-[14px] border border-[rgba(20,22,25,0.10)] bg-[rgba(255,255,255,0.94)] px-3 py-2.5 text-[11.5px] shadow-[0_4px_16px_rgba(20,22,25,0.10)] backdrop-blur-md lg:flex">
             <div className="flex items-center justify-between gap-2">
@@ -538,7 +581,7 @@ export default function App() {
             </div>
 
             {legendScale ? (
-              <div className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1.5">
                 <div
                   className="h-2 w-full rounded-full border border-[rgba(20,22,25,0.08)]"
                   style={{ background: legendScale.cssGradient }}
@@ -548,7 +591,93 @@ export default function App() {
                     <span key={tick}>{tick}</span>
                   ))}
                 </div>
-                <div className="truncate text-[10.5px] text-[#434954]">{legendScale.description}</div>
+                <div className="text-[10.5px] leading-[1.35] text-[#434954]">
+                  {legendScale.description}
+                </div>
+
+                {/* Separate toggleable live Soil Moisture channel on Soil overlay */}
+                {activeScaleLayer === 'soil' && (
+                  <div className="flex flex-col gap-1 rounded-[8px] border border-[rgba(20,22,25,0.08)] bg-[#f8f9fa] px-2 py-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-medium text-[#141619]">
+                        Soil moisture (0–1 cm)
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="toggle-soil-moisture"
+                        aria-pressed={showSoilMoisture}
+                        onClick={() => setShowSoilMoisture((prev) => !prev)}
+                        className={`h-5 cursor-pointer rounded-[5px] px-2 text-[10px] font-semibold transition-colors ${
+                          showSoilMoisture
+                            ? 'bg-[#0369a1] text-white'
+                            : 'border border-[rgba(20,22,25,0.16)] bg-white text-[#434954] hover:text-[#141619]'
+                        }`}
+                      >
+                        {showSoilMoisture ? 'On' : 'Off'}
+                      </button>
+                    </div>
+                    {showSoilMoisture && (
+                      <div data-testid="soil-moisture-legend" className="flex flex-col gap-0.5">
+                        <div
+                          className="h-1.5 w-full rounded-full"
+                          style={{
+                            background:
+                              'linear-gradient(90deg, #fef3c7 0%, #7dd3fc 35%, #0ea5e9 70%, #0369a1 100%)',
+                          }}
+                        />
+                        <div className="font-mono-tabular flex items-center justify-between text-[9.5px] text-[#434954]">
+                          <span>0.00</span>
+                          <span>0.15</span>
+                          <span>0.30</span>
+                          <span>0.45 m³/m³</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Separate live instantaneous precipitation readout on Rainfall overlay */}
+                {activeScaleLayer === 'rainfall' && (
+                  <div
+                    data-testid="rainfall-live-badge"
+                    className="font-mono-tabular flex items-center justify-between rounded-[7px] border border-blue-200 bg-blue-50/70 px-2 py-1 text-[10.5px] text-[#1e3a8a]"
+                  >
+                    <span className="font-medium">
+                      {liveRainMmHr !== null
+                        ? `Now: ${liveRainMmHr.toFixed(1)} mm/h`
+                        : 'Now: waiting for Open-Meteo grid'}
+                    </span>
+                    <span className="text-[10px] text-[#434954]">
+                      {liveRainMmHr !== null && liveRainMmHr > 0.1
+                        ? 'raining (animated)'
+                        : 'dry (static)'}
+                    </span>
+                  </div>
+                )}
+
+                {/* Explicit No live telemetry badge on Groundwater overlay */}
+                {activeScaleLayer === 'groundwater' && (
+                  <div
+                    data-testid="groundwater-no-telemetry"
+                    className="rounded-[7px] border border-amber-300 bg-amber-50 px-2 py-1 text-[10.5px] font-medium text-amber-900"
+                  >
+                    No live telemetry · District aquifer classification only
+                  </div>
+                )}
+
+                {/* Explicit empty state when Forest has 0 OSM polygons and Bhuvan WMS is off/unavailable */}
+                {isForestEmpty && (
+                  <div
+                    data-testid="forest-empty-state"
+                    className="rounded-[7px] border border-[rgba(20,22,25,0.12)] bg-[#f8f8f5] px-2 py-1 text-[10.5px] text-[#434954]"
+                  >
+                    No forest data: 0 OSM polygons in radius;{' '}
+                    {wmsCapabilities.bhuvan_lulc_1516?.available === false
+                      ? 'Bhuvan LULC WMS unavailable'
+                      : 'Bhuvan LULC WMS off'}
+                  </div>
+                )}
+
                 <div
                   data-testid="overlay-data-source"
                   className="flex items-center gap-1.5 truncate text-[10px] font-medium text-[#6c7380]"
@@ -565,7 +694,7 @@ export default function App() {
               <div className="truncate text-[10.5px] text-[#6c7380]">
                 {activeExtraNames.length > 0
                   ? `WMS active: ${activeExtraNames.join(' · ')}`
-                  : 'Pick an overlay below for real georeferenced spatial data'}
+                  : 'Pick an overlay below to inspect modeled, atlas, or mapped OSM layers'}
               </div>
             )}
 
@@ -601,6 +730,7 @@ export default function App() {
               profile={profile}
               baseMap={baseMap}
               activeExtraOverlays={activeExtraOverlays}
+              wmsCapabilities={wmsCapabilities}
               overlayOpacity={overlayOpacity}
               enabledLayers={enabledLayers}
               focusedLayer={focusedLayer}
@@ -634,13 +764,12 @@ export default function App() {
               profile={profile}
               enabledLayers={enabledLayers}
               focusedLayer={focusedLayer}
+              wmsCapabilities={wmsCapabilities}
               isLoading={isLoading}
               loadingLayerId={loadingLayerId}
               onRefreshLive={() => {
-                const isRawPin = profile.place.short_name.startsWith('Pinned (');
-                const query = isRawPin
-                  ? `${profile.place.lat},${profile.place.lon}`
-                  : profile.place.short_name;
+                // Always pass exact coordinates so refreshes never drift via re-geocoding.
+                const query = `${profile.place.lat},${profile.place.lon}`;
                 void fetchLiveProfile(query, profile.place.short_name);
               }}
               onFetchLayerLive={(id) => void handleFetchLayerLive(id)}

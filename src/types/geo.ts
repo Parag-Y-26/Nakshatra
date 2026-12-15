@@ -10,7 +10,7 @@ export type LayerId =
   | 'surface_water'
   | 'crops';
 
-export type LayerStatus = 'ok' | 'partial' | 'no_data' | 'skipped' | 'error';
+export type LayerStatus = 'ok' | 'partial' | 'no_data' | 'skipped' | 'error' | 'timeout';
 
 export type DataKind =
   | 'measured'
@@ -87,6 +87,7 @@ export interface WindValue {
   direction_deg: number | null;
   speed_80m_kmh: number | null;
   climatology_ann_ms: number | null;
+  climatology_ann_kmh?: number | null;
 }
 
 export interface RainfallValue {
@@ -95,6 +96,8 @@ export interface RainfallValue {
   monsoon_pct: number;
   monthly_mm: number[];
   mean_temp_c: number | null;
+  imd_district_normal_mm?: number | null;
+  climatology_source?: string;
 }
 
 export interface GroundwaterValue {
@@ -104,6 +107,7 @@ export interface GroundwaterValue {
   distance_km: number | null;
   water_level_mbgl: number | null;
   telemetry_available: boolean;
+  reason?: string;
 }
 
 export interface MineralCitation {
@@ -128,6 +132,10 @@ export interface FeaturePin {
   lat: number;
   lon: number;
   distance_km?: number;
+  osm_id?: string;
+  unnamed?: boolean;
+  /** Real OSM way/relation coordinates as [lat, lon] pairs (polylines or closed polygon rings). */
+  geometry?: Array<[number, number]>;
 }
 
 export interface InfraValue {
@@ -141,6 +149,7 @@ export interface InfraValue {
   };
   bhuvan_class: string;
   features: FeaturePin[];
+  truncated?: boolean;
   ownership_disclaimer: string;
 }
 
@@ -151,6 +160,7 @@ export interface ForestValue {
   bhuvan_layer: string;
   wms_url: string;
   features: FeaturePin[];
+  truncated?: boolean;
 }
 
 export interface SoilValue {
@@ -176,6 +186,7 @@ export interface SurfaceWaterValue {
   };
   basin_note: string;
   features: FeaturePin[];
+  truncated?: boolean;
 }
 
 export interface CropsValue {
@@ -188,6 +199,8 @@ export interface CropsValue {
   mandi_records: Array<{
     market: string;
     commodity: string;
+    min_price_inr_qtl?: number | null;
+    max_price_inr_qtl?: number | null;
     modal_price_inr_qtl: number;
     arrival_date: string;
   }>;
@@ -199,13 +212,30 @@ export interface MapMarker {
   category: string;
   lat: number;
   lon: number;
+  osm_id?: string;
+  unnamed?: boolean;
+  geometry?: Array<[number, number]>;
+}
+
+export interface WmsOverlayCapability {
+  available: boolean;
+  layer?: string;
+  srs?: 'EPSG:3857' | 'EPSG:4326';
+  version?: '1.1.1' | '1.3.0';
+  error?: string;
+}
+
+export interface WmsCapabilitiesResponse {
+  checked_at: string;
+  stale: boolean;
+  overlays: Record<string, WmsOverlayCapability>;
 }
 
 export interface DistrictSummary {
   district_id: string;
   district_name: string;
   division: string;
-  resolution_method: 'polygon';
+  resolution_method: 'polygon' | 'nearest_edge';
 }
 
 export interface AreaProfile {
@@ -285,7 +315,7 @@ export interface LiveSpatialGridPoint {
   wind_speed_kmh?: number | null;
   wind_dir_deg?: number | null;
   wind_gusts_kmh?: number | null;
-  precipitation_mm?: number | null;
+  precip_mm_per_hr?: number | null;
   soil_moisture?: number | null;
   soil_temp_c?: number | null;
 }

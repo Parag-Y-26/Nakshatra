@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createOriginHostGuard,
   extractHostnameFromHostHeader,
   parseAllowedOrigins,
+  parseFiniteNumber,
+  parseLatitude,
+  parseLongitude,
+  parsePositiveNumber,
   validateRequestOriginAndHost,
 } from './security.ts';
 
@@ -61,4 +66,92 @@ test('validateRequestOriginAndHost blocks DNS-rebinding Host headers unless conf
   assert.equal(parsed.origins.has('https://geo.internal.example'), true);
   assert.equal(parsed.hostnames.has('geo.internal.example'), true);
   assert.equal(parsed.origins.size, 1);
+});
+
+test('strict numeric parsers reject empty strings, non-finite values, and out-of-range coordinates', () => {
+  for (const bad of ['', '   ', undefined, null, NaN, Infinity, -Infinity, 'abc', true, false, [], {}]) {
+    assert.equal(parseFiniteNumber(bad), null, `expected null for ${String(bad)}`);
+  }
+  assert.equal(parseFiniteNumber(0), 0);
+  assert.equal(parseFiniteNumber('0'), 0);
+  assert.equal(parseFiniteNumber('-12.5'), -12.5);
+
+  assert.equal(parseLatitude(18.76), 18.76);
+  assert.equal(parseLatitude(-90), -90);
+  assert.equal(parseLatitude(90), 90);
+  assert.equal(parseLatitude(90.01), null);
+  assert.equal(parseLatitude(-91), null);
+  assert.equal(parseLatitude(''), null);
+
+  assert.equal(parseLongitude(73.45), 73.45);
+  assert.equal(parseLongitude(-180), -180);
+  assert.equal(parseLongitude(180), 180);
+  assert.equal(parseLongitude(180.5), null);
+  assert.equal(parseLongitude(-181), null);
+  assert.equal(parseLongitude(''), null);
+
+  assert.equal(parsePositiveNumber(2.5), 2.5);
+  assert.equal(parsePositiveNumber('4'), 4);
+  assert.equal(parsePositiveNumber(0), null);
+  assert.equal(parsePositiveNumber(-1), null);
+  assert.equal(parsePositiveNumber(''), null);
+});
+
+test('createOriginHostGuard handles OPTIONS preflight with CORS headers for allowed origins and 403 for untrusted origins', () => {
+  const guard = createOriginHostGuard();
+
+  // Allowed localhost origin on OPTIONS
+  const headers: Record<string, string> = {};
+  let statusCode = 0;
+  let ended = false;
+  guard(
+    {
+      method: 'OPTIONS',
+      baseUrl: '/mcp',
+      originalUrl: '/mcp',
+      headers: { host: 'localhost:3000', origin: 'http://localhost:3000' },
+    } as never,
+    {
+      setHeader: (k: string, v: string) => {
+        headers[k.toLowerCase()] = v;
+      },
+      status: (code: number) => {
+        statusCode = code;
+        return {
+          end: () => {
+            ended = true;
+          },
+        };
+      },
+    } as never,
+    () => {
+      assert.fail('OPTIONS should not call next()');
+    }
+  );
+  assert.equal(statusCode, 204);
+  assert.equal(ended, true);
+  assert.equal(headers['access-control-allow-origin'], 'http://localhost:3000');
+  assert.ok(headers['access-control-allow-methods']?.includes('OPTIONS'));
+  assert.ok(headers['access-control-allow-headers']?.includes('Content-Type'));
+
+  // Untrusted origin on OPTIONS -> 403
+  let rejectedStatus = 0;
+  guard(
+    {
+      method: 'OPTIONS',
+      baseUrl: '/mcp',
+      originalUrl: '/mcp',
+      headers: { host: 'localhost:3000', origin: 'https://evil.example' },
+    } as never,
+    {
+      status: (code: number) => {
+        rejectedStatus = code;
+        return { json: () => {} };
+      },
+    } as never,
+    () => {
+      assert.fail('Untrusted OPTIONS should not call next()');
+    }
+  );
+  assert.equal(rejectedStatus, 403);
 });

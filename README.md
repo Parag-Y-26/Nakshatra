@@ -44,6 +44,13 @@ npm run build        # Build frontend (dist/) + server bundle (dist-server/serve
 NODE_ENV=production npm start  # Run production server serving dist/
 ```
 
+## Required & Optional Environment Variables
+
+- `VITE_GOOGLE_MAPS_API_KEY` (**required for the web UI**): Google Maps JavaScript API key used by the interactive map canvas.
+- `VITE_GOOGLE_MAPS_MAP_ID` *(optional)*: Google Maps Map ID for cloud styling / Advanced Markers.
+- `NOMINATIM_USER_AGENT` (**recommended / required per OSM Nominatim Usage Policy**): Identify your application and a real contact email or project URL (e.g. `my-app/1.0 (contact@yourdomain.org)`). The server logs a startup warning if unset.
+- `DATA_GOV_IN_API_KEY` *(optional)*: Enables live Agmarknet mandi price queries and `query_data_gov_in`.
+
 ## Local Network Security (`HOST` & `ALLOWED_ORIGINS`)
 
 To protect local MCP and REST endpoints (`/mcp` and `/api/*`) from DNS-rebinding and unauthorized cross-origin requests:
@@ -66,12 +73,12 @@ To protect local MCP and REST endpoints (`/mcp` and `/api/*`) from DNS-rebinding
 | Forest | OSM Overpass + ISRO Bhuvan 1:50K LULC WMS | No | `mapped` |
 | Surface Water | OSM Overpass + India-WRIS basin registry | No | `mapped` |
 | Soil Type | ISRIC SoilGrids v2.0 + NBSS&LUP 36-district fallback + Open-Meteo | No | `inferred` |
-| Groundwater | GSDA Maharashtra / CGWB aquifer registry | No (live telemetry requires Indian IP) | `cited` |
+| Groundwater | GSDA Maharashtra / CGWB aquifer registry | No (cited registry; no live telemetry client implemented) | `cited` |
 | Crops & Mandi | Agro-climatic rules + optional `DATA_GOV_IN_API_KEY` Agmarknet | Optional | `inferred` / `measured` |
 
 ## Attributions
 
-- Base maps: Esri World Street / Imagery / Topo / Light Gray Canvas
+- Interactive Web UI Base Map: Google Maps JavaScript API (`VITE_GOOGLE_MAPS_API_KEY` required); Standalone HTML Export: bundled Leaflet with Esri / OSM tile layers
 - Government LULC WMS: ISRO Bhuvan NRSC (`lulc:MH_LULC50K_1516` & `1112`)
 - Elevation, AQI, Wind & Soil Moisture: Open-Meteo (Copernicus DEM 90m / ECMWF CAMS)
 - Rainfall & Wind Climatology: NASA Langley Research Center POWER Project

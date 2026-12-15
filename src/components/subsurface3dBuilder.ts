@@ -1,7 +1,12 @@
 import * as THREE from 'three';
 import {
   buildCutawayTerrainGeometry,
+  computePiezometerPosition,
+  computeSafeCutFraction,
   evaluateWaterTableY,
+  innerWallCoordAtU,
+  mineralWorldY,
+  outerWallCoordAtU,
   type CompositionMode,
   type MineralFormationSpec,
   type SubsurfaceComposition,
@@ -21,18 +26,50 @@ function seeded01(seed: number): number {
   return x - Math.floor(x);
 }
 
+/** Safely disposes all BufferGeometries, Materials, and CanvasTextures under an Object3D subtree. */
+export function disposeObject3D(root: THREE.Object3D): void {
+  const disposedGeos = new Set<THREE.BufferGeometry>();
+  const disposedMats = new Set<THREE.Material>();
+  const disposedTex = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
+      if (obj.geometry && !disposedGeos.has(obj.geometry)) {
+        disposedGeos.add(obj.geometry);
+        obj.geometry.dispose();
+      }
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (!m || disposedMats.has(m)) continue;
+        disposedMats.add(m);
+        if ('map' in m && m.map instanceof THREE.Texture && !disposedTex.has(m.map)) {
+          disposedTex.add(m.map);
+          m.map.dispose();
+        }
+        m.dispose();
+      }
+    }
+  });
+}
+
 /**
- * Generates a rich, data-driven 1024×512 procedural geological cross-section CanvasTexture
+ * Generates a data-driven 1024×512 procedural geological cross-section CanvasTexture
  * aligned to the exact world-Y height of the terrain plinth and hills:
  *   - uv.y = 1 (top of canvas, py = 0)  -> maxTopY (highest mountain peak)
- *   - uv.y = baseThickness / maxTopY    -> plinth shoulder (lowest valley elevation)
+ *   - uv.y = baseThickness / maxTopY    -> datum break (true-scale terrain above / schematic subsurface below)
  *   - uv.y = 0 (bottom of canvas, py=h) -> y = 0 (deep bedrock base)
+ *
+ * Per-column water table height is evaluated via `evaluateWaterTableY(wx, wz, mesh, composition)`
+ * using `wallCoordAtU(u)` so wall waterlines match the 3D water table surface with zero gap or sine drift.
+ * Mineral stripes are painted at `mineralWorldY(spec, mesh.baseThickness)` matching the 3D mineral meshes.
  */
 export function buildDynamicStrataTexture(
   mesh: SolidTerrainMeshData,
   composition: SubsurfaceComposition,
   visibility: SubsurfaceLayerVisibility,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  wallCoordAtU: (u: number) => { x: number; z: number } = (u) =>
+    outerWallCoordAtU(u, mesh.worldSize)
 ): THREE.CanvasTexture {
   const w = 1024;
   const h = 512;
@@ -45,10 +82,24 @@ export function buildDynamicStrataTexture(
   const worldYToPx = (worldY: number) => Math.round((1 - clamp01(worldY / maxTopY)) * h);
 
   const plinthTopPx = worldYToPx(mesh.baseThickness);
-  const wtWorldY = mesh.baseThickness * composition.groundwater.waterTablePlinthFrac;
-  const aqBotWorldY = mesh.baseThickness * composition.aquifer.bottomPlinthFrac;
-  const wtPx = worldYToPx(wtWorldY);
+  const aqBotWorldY = Math.max(0.22, mesh.baseThickness * composition.aquifer.bottomPlinthFrac);
   const aqBotPx = worldYToPx(aqBotWorldY);
+
+  // Sample exact per-column water table pixel Y along the wall using evaluateWaterTableY (zero sine wave)
+  const sampleStepPx = 8;
+  const colSamples = Math.floor(w / sampleStepPx) + 1;
+  const wtPxBySample = new Float32Array(colSamples);
+  let meanWtPx = 0;
+  for (let i = 0; i < colSamples; i++) {
+    const px = Math.min(w, i * sampleStepPx);
+    const u = px / w;
+    const { x: wx, z: wz } = wallCoordAtU(u);
+    const wtY = evaluateWaterTableY(wx, wz, mesh, composition);
+    const py = worldYToPx(wtY);
+    wtPxBySample[i] = py;
+    meanWtPx += py;
+  }
+  meanWtPx /= colSamples;
 
   // 1. Base Rock & Soil Vertical Stratigraphy
   const grad = ctx.createLinearGradient(0, 0, 0, h);
@@ -68,39 +119,37 @@ export function buildDynamicStrataTexture(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle horizontal bedding / basalt flow strata + vadose rock jointing throughout upper wall
+  // Subtle horizontal bedding / basalt flow strata lines
   for (let i = 0; i < 16; i++) {
     const baseY = (i / 16) * h;
     ctx.beginPath();
-    for (let x = 0; x <= w; x += 24) {
-      const wave = Math.sin(x * 0.016 + i * 2.1) * 4 + Math.cos(x * 0.041 - i) * 1.8;
-      if (x === 0) ctx.moveTo(x, baseY + wave);
-      else ctx.lineTo(x, baseY + wave);
-    }
-    ctx.strokeStyle = i % 2 === 0 ? 'rgba(18, 18, 22, 0.28)' : 'rgba(232, 218, 198, 0.16)';
-    ctx.lineWidth = i % 3 === 0 ? 3.4 : 1.9;
+    ctx.moveTo(0, baseY);
+    ctx.lineTo(w, baseY);
+    ctx.strokeStyle = i % 2 === 0 ? 'rgba(18, 18, 22, 0.24)' : 'rgba(232, 218, 198, 0.14)';
+    ctx.lineWidth = i % 3 === 0 ? 2.8 : 1.6;
     ctx.stroke();
   }
 
-  // Distinct weathered sub-soil & vadose jointing texture between surface soil and water table
-  const vadoseTop = Math.max(0, plinthTopPx - 28);
-  const vadoseBot = Math.max(vadoseTop + 20, wtPx);
+  // Weathered sub-soil & vadose jointing texture between datum break and water table
+  const vadoseTop = Math.max(0, plinthTopPx);
+  const vadoseBot = Math.max(vadoseTop + 16, Math.round(meanWtPx));
   ctx.save();
   ctx.beginPath();
   ctx.rect(0, vadoseTop, w, vadoseBot - vadoseTop);
   ctx.clip();
-  if (composition.aquifer.archetype === 'fractured_basalt' || composition.aquifer.archetype === 'crystalline') {
-    // Vertical columnar cooling joints in upper Deccan Basalt / Crystalline rock
+  if (
+    composition.aquifer.archetype === 'fractured_basalt' ||
+    composition.aquifer.archetype === 'crystalline'
+  ) {
     ctx.strokeStyle = 'rgba(20, 22, 28, 0.24)';
     ctx.lineWidth = 2;
     for (let x = 22; x < w; x += 36) {
       ctx.beginPath();
-      ctx.moveTo(x + (seeded01(x) - 0.5) * 6, vadoseTop);
-      ctx.lineTo(x + (seeded01(x * 1.7) - 0.5) * 10, vadoseBot);
+      ctx.moveTo(x + (seeded01(x) - 0.5) * 5, vadoseTop);
+      ctx.lineTo(x + (seeded01(x * 1.7) - 0.5) * 8, vadoseBot);
       ctx.stroke();
     }
   } else {
-    // Sedimentary / alluvial cross-bedding stipple in vadose zone
     ctx.strokeStyle = 'rgba(235, 222, 198, 0.18)';
     ctx.lineWidth = 1.6;
     for (let x = -40; x < w + 40; x += 28) {
@@ -112,25 +161,24 @@ export function buildDynamicStrataTexture(
   }
   ctx.restore();
 
-  // 2. Saturated Aquifer Horizon Band (when Aquifer layer enabled)
+  // 2. Saturated Aquifer Horizon Band (top conforms per-column to evaluateWaterTableY!)
   if (visibility.aquifer && composition.hasAquifer) {
-    const aqHeight = Math.max(24, aqBotPx - wtPx);
-    const aqGrad = ctx.createLinearGradient(0, wtPx, 0, aqBotPx);
+    const aqHeight = Math.max(20, aqBotPx - meanWtPx);
+    const aqGrad = ctx.createLinearGradient(0, Math.min(...wtPxBySample), 0, aqBotPx);
     aqGrad.addColorStop(0, 'rgba(14, 165, 233, 0.72)');
-    aqGrad.addColorStop(0.42, 'rgba(3, 105, 161, 0.76)');
+    aqGrad.addColorStop(0.45, 'rgba(3, 105, 161, 0.76)');
     aqGrad.addColorStop(1, 'rgba(12, 74, 110, 0.68)');
 
     ctx.save();
     ctx.beginPath();
-    for (let x = 0; x <= w; x += 16) {
-      const wave = Math.sin(x * 0.018) * 5 + Math.cos(x * 0.043) * 2.5;
-      if (x === 0) ctx.moveTo(x, wtPx + wave);
-      else ctx.lineTo(x, wtPx + wave);
+    for (let i = 0; i < colSamples; i++) {
+      const px = Math.min(w, i * sampleStepPx);
+      const py = wtPxBySample[i];
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
     }
-    for (let x = w; x >= 0; x -= 16) {
-      const wave = Math.sin(x * 0.015 + 1.4) * 5;
-      ctx.lineTo(x, aqBotPx + wave);
-    }
+    ctx.lineTo(w, aqBotPx);
+    ctx.lineTo(0, aqBotPx);
     ctx.closePath();
     ctx.fillStyle = aqGrad;
     ctx.fill();
@@ -139,175 +187,164 @@ export function buildDynamicStrataTexture(
     ctx.clip();
     const arch = composition.aquifer.archetype;
     if (arch === 'alluvial' || arch === 'laterite') {
-      // Porous sand/gravel pebbles or laterite cavities filled with water
-      for (let i = 0; i < 220; i++) {
+      for (let i = 0; i < 200; i++) {
         const px = seeded01(i * 3.1) * w;
-        const py = wtPx + seeded01(i * 7.3) * aqHeight;
+        const py = meanWtPx + seeded01(i * 7.3) * aqHeight;
         const rx = 3 + seeded01(i * 11.7) * 7;
         const ry = 2 + seeded01(i * 5.9) * 3.5;
         ctx.fillStyle =
-          i % 3 === 0 ? 'rgba(186, 230, 253, 0.34)' : i % 2 === 0 ? 'rgba(226, 206, 172, 0.28)' : 'rgba(7, 89, 133, 0.42)';
+          i % 3 === 0
+            ? 'rgba(186, 230, 253, 0.34)'
+            : i % 2 === 0
+              ? 'rgba(226, 206, 172, 0.28)'
+              : 'rgba(7, 89, 133, 0.42)';
         ctx.beginPath();
         ctx.ellipse(px, py, rx, ry, seeded01(i) * 0.5, 0, Math.PI * 2);
         ctx.fill();
       }
     } else if (arch === 'gondwana_sedimentary') {
-      // Inclined porous sandstone cross-beds + karst water seams
       ctx.strokeStyle = 'rgba(186, 230, 253, 0.38)';
       ctx.lineWidth = 2;
       for (let x = -60; x < w + 60; x += 26) {
         ctx.beginPath();
-        ctx.moveTo(x, wtPx - 6);
+        ctx.moveTo(x, meanWtPx - 12);
         ctx.lineTo(x + 48, aqBotPx + 6);
         ctx.stroke();
       }
     } else {
-      // Fractured Basalt / Crystalline glowing cyan fracture network
-      ctx.strokeStyle = 'rgba(125, 211, 252, 0.65)';
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.62)';
       ctx.lineWidth = 2.2;
-      for (let i = 0; i < 26; i++) {
-        const sx = (i + 0.5) * (w / 26) + (seeded01(i * 4.3) - 0.5) * 18;
+      for (let i = 0; i < 24; i++) {
+        const sx = (i + 0.5) * (w / 24) + (seeded01(i * 4.3) - 0.5) * 16;
         ctx.beginPath();
-        ctx.moveTo(sx, wtPx - 4);
-        ctx.lineTo(sx + (seeded01(i * 8.1) - 0.5) * 28, wtPx + aqHeight * 0.48);
-        ctx.lineTo(sx + (seeded01(i * 13.7) - 0.5) * 34, aqBotPx + 4);
-        ctx.stroke();
-      }
-      // Horizontal vesicular flow contact channels
-      for (const frac of [0.33, 0.68]) {
-        ctx.beginPath();
-        for (let x = 0; x <= w; x += 20) {
-          const y = wtPx + aqHeight * frac + Math.sin(x * 0.03 + frac * 9) * 3;
-          if (x === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.strokeStyle = 'rgba(186, 230, 253, 0.52)';
-        ctx.lineWidth = 2.6;
+        ctx.moveTo(sx, meanWtPx - 8);
+        ctx.lineTo(sx + (seeded01(i * 8.1) - 0.5) * 24, meanWtPx + aqHeight * 0.48);
+        ctx.lineTo(sx + (seeded01(i * 13.7) - 0.5) * 30, aqBotPx + 4);
         ctx.stroke();
       }
     }
     ctx.restore();
   }
 
-  // 3. Crisp Glowing Phreatic Water Table Horizon Line (when Groundwater layer enabled)
+  // 3. Per-Column Water Table Horizon Line (dashed when schematic/unmeasured, solid when GSDA-measured)
   if (visibility.groundwater && composition.hasGroundwater) {
+    ctx.save();
+    if (!composition.groundwater.isMeasured) {
+      ctx.setLineDash([14, 8]);
+    }
     ctx.beginPath();
-    for (let x = 0; x <= w; x += 12) {
-      const wave = Math.sin(x * 0.018) * 5 + Math.cos(x * 0.043) * 2.5;
-      if (x === 0) ctx.moveTo(x, wtPx + wave);
-      else ctx.lineTo(x, wtPx + wave);
+    for (let i = 0; i < colSamples; i++) {
+      const px = Math.min(w, i * sampleStepPx);
+      const py = wtPxBySample[i];
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
     }
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.95)';
-    ctx.lineWidth = 5;
+    ctx.lineWidth = 4.5;
     ctx.stroke();
 
     ctx.strokeStyle = 'rgba(224, 242, 254, 0.95)';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.8;
     ctx.stroke();
+    ctx.restore();
 
-    // Hydrogeological inverted-triangle water-table symbols along the line
+    // Hydrogeological inverted-triangle water-table symbols anchored right on the evaluated curve
     ctx.fillStyle = '#e0f2fe';
     for (let x = 64; x < w; x += 160) {
-      const wave = Math.sin(x * 0.018) * 5 + Math.cos(x * 0.043) * 2.5;
-      const ty = wtPx + wave - 3;
+      const sampleIdx = Math.min(colSamples - 1, Math.round(x / sampleStepPx));
+      const ty = wtPxBySample[sampleIdx] - 3;
       ctx.beginPath();
-      ctx.moveTo(x - 7, ty - 9);
-      ctx.lineTo(x + 7, ty - 9);
+      ctx.moveTo(x - 6, ty - 8);
+      ctx.lineTo(x + 6, ty - 8);
       ctx.lineTo(x, ty);
       ctx.closePath();
       ctx.fill();
     }
   }
 
-  // 4. Visual Mineral Horizons / Seams / Ore Lenses on the Cutaway Walls
+  // 4. Visual Mineral Horizons at exact `mineralWorldY(m, mesh.baseThickness)` (identical to 3D mineral meshes!)
   if (visibility.minerals && composition.minerals.length > 0) {
     composition.minerals.forEach((m, idx) => {
-      const centerWorldY = mesh.baseThickness * (1 - m.depthFrac);
+      const centerWorldY = mineralWorldY(m, mesh.baseThickness);
       const bandWorldH = Math.max(0.14, mesh.baseThickness * m.thicknessFrac);
       const cy = worldYToPx(centerWorldY);
-      const bandPx = Math.max(14, Math.abs(worldYToPx(centerWorldY + bandWorldH * 0.5) - worldYToPx(centerWorldY - bandWorldH * 0.5)));
+      const bandPx = Math.max(
+        14,
+        Math.abs(
+          worldYToPx(centerWorldY + bandWorldH * 0.5) - worldYToPx(centerWorldY - bandWorldH * 0.5)
+        )
+      );
 
       if (m.geometryKind === 'seam') {
-        // Continuous bedded seam (Coal / Limestone)
-        ctx.beginPath();
-        for (let x = 0; x <= w; x += 20) {
-          const wave = Math.sin(x * 0.014 + idx * 1.9) * 6;
-          if (x === 0) ctx.moveTo(x, cy - bandPx * 0.5 + wave);
-          else ctx.lineTo(x, cy - bandPx * 0.5 + wave);
-        }
-        for (let x = w; x >= 0; x -= 20) {
-          const wave = Math.sin(x * 0.014 + idx * 1.9) * 6;
-          ctx.lineTo(x, cy + bandPx * 0.5 + wave);
-        }
-        ctx.closePath();
+        // Horizontal bedded seam centered strictly at cy = worldYToPx(mineralWorldY(m, baseThickness))
         ctx.fillStyle = m.colorHex;
-        ctx.fill();
+        ctx.fillRect(0, cy - bandPx * 0.5, w, bandPx);
         ctx.strokeStyle = m.accentHex;
         ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, cy - bandPx * 0.5);
+        ctx.lineTo(w, cy - bandPx * 0.5);
+        ctx.moveTo(0, cy + bandPx * 0.5);
+        ctx.lineTo(w, cy + bandPx * 0.5);
         ctx.stroke();
       } else if (m.geometryKind === 'lens') {
-        // Discontinuous nodular plateau lenses (Bauxite / Silica Sand)
         for (let p = 0; p < 5; p++) {
-          const lx = (p + 0.5) * (w / 5) + (seeded01(idx * 17 + p) - 0.5) * 45;
-          const ly = cy + (seeded01(idx * 23 + p) - 0.5) * 14;
-          const rx = 52 + seeded01(p * 7 + idx) * 34;
-          const ry = bandPx * 0.55;
+          const lx = (p + 0.5) * (w / 5) + (seeded01(idx * 17 + p) - 0.5) * 40;
+          const rx = 50 + seeded01(p * 7 + idx) * 30;
+          const ry = bandPx * 0.52;
           ctx.fillStyle = m.colorHex;
           ctx.beginPath();
-          ctx.ellipse(lx, ly, rx, ry, 0, 0, Math.PI * 2);
+          ctx.ellipse(lx, cy, rx, ry, 0, 0, Math.PI * 2);
           ctx.fill();
           ctx.strokeStyle = m.accentHex;
           ctx.lineWidth = 2;
           ctx.stroke();
         }
       } else if (m.geometryKind === 'vein' || m.geometryKind === 'lode') {
-        // Dipping metallic ore veins / lodes (Iron Ore, Manganese, Kyanite, Copper)
         for (let p = 0; p < 6; p++) {
           const sx = (p + 0.35) * (w / 6);
           ctx.beginPath();
-          ctx.moveTo(sx - 24, cy + bandPx * 0.9);
-          ctx.quadraticCurveTo(sx + 10, cy, sx + 42, cy - bandPx * 0.9);
+          ctx.moveTo(sx - 24, cy + bandPx * 0.65);
+          ctx.quadraticCurveTo(sx + 10, cy, sx + 40, cy - bandPx * 0.65);
           ctx.strokeStyle = m.colorHex;
-          ctx.lineWidth = m.geometryKind === 'lode' ? 14 : 9;
+          ctx.lineWidth = m.geometryKind === 'lode' ? 13 : 9;
           ctx.lineCap = 'round';
           ctx.stroke();
 
           ctx.strokeStyle = m.accentHex;
-          ctx.lineWidth = 2.8;
+          ctx.lineWidth = 2.6;
           ctx.stroke();
         }
       } else if (m.geometryKind === 'geode') {
-        // Crystalline vug/geode pockets (Zeolites / Fluorite)
         for (let p = 0; p < 12; p++) {
-          const gx = (p + 0.5) * (w / 12) + (seeded01(p * 9.3) - 0.5) * 28;
-          const gy = cy + (seeded01(p * 4.7) - 0.5) * 26;
+          const gx = (p + 0.5) * (w / 12) + (seeded01(p * 9.3) - 0.5) * 24;
           ctx.fillStyle = m.colorHex;
           ctx.beginPath();
-          ctx.arc(gx, gy, 9, 0, Math.PI * 2);
+          ctx.arc(gx, cy, 8.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.fillStyle = m.accentHex;
           ctx.beginPath();
-          ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+          ctx.arc(gx, cy, 4.2, 0, Math.PI * 2);
           ctx.fill();
         }
       } else {
-        // Columnar Deccan Trap Basalt vertical cooling joints
+        // Columnar Deccan Trap Basalt vertical cooling joints centered on cy
         ctx.strokeStyle = 'rgba(15, 17, 22, 0.42)';
         ctx.lineWidth = 2;
         for (let x = 22; x < w; x += 36) {
           ctx.beginPath();
-          ctx.moveTo(x, cy - bandPx * 0.9);
-          ctx.lineTo(x + (seeded01(x) - 0.5) * 4, cy + bandPx * 1.1);
+          ctx.moveTo(x, cy - bandPx * 0.8);
+          ctx.lineTo(x + (seeded01(x) - 0.5) * 4, cy + bandPx * 0.8);
           ctx.stroke();
         }
       }
     });
   }
 
-  // 5. Deep Bedrock Grain Texture (Granite speckles for crystalline or dark basalt joints)
+  // 5. Deep Bedrock Grain Texture
   const bedTopPx = worldYToPx(mesh.baseThickness * 0.22);
   if (composition.bedrockLabel.toLowerCase().includes('crystalline')) {
-    for (let i = 0; i < 240; i++) {
+    for (let i = 0; i < 220; i++) {
       const gx = seeded01(i * 19.3) * w;
       const gy = bedTopPx + seeded01(i * 6.7) * (h - bedTopPx);
       ctx.fillStyle = i % 2 === 0 ? 'rgba(244, 219, 216, 0.22)' : 'rgba(24, 22, 26, 0.35)';
@@ -315,9 +352,30 @@ export function buildDynamicStrataTexture(
     }
   }
 
+  // 6. Crisp Datum Break Line at y = mesh.baseThickness (True-Scale Terrain Above / Schematic Subsurface Below)
+  ctx.save();
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.82)';
+  ctx.lineWidth = 2.5;
+  ctx.setLineDash([10, 6]);
+  ctx.beginPath();
+  ctx.moveTo(0, plinthTopPx);
+  ctx.lineTo(w, plinthTopPx);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Clean subtle schematic stratigraphy stamp centered within each 256px wall quarter, clear of the plinth bevel
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.78)';
+  ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  for (const centerX of [128, 384, 640, 896]) {
+    ctx.fillText('SCHEMATIC · NOT TO VERTICAL SCALE', centerX, h - 28);
+  }
+  ctx.restore();
+
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.anisotropy = Math.min(8, maxAnisotropy);
   tex.needsUpdate = true;
@@ -335,7 +393,6 @@ function buildWaterSurfaceTexture(isSaline: boolean, maxAnisotropy: number): THR
   ctx.fillStyle = isSaline ? '#0e7490' : '#0284c7';
   ctx.fillRect(0, 0, size, size);
 
-  // Flowing aquatic contour ripples
   for (let i = 0; i < 18; i++) {
     const y = (i / 18) * size;
     ctx.beginPath();
@@ -349,7 +406,6 @@ function buildWaterSurfaceTexture(isSaline: boolean, maxAnisotropy: number): THR
     ctx.stroke();
   }
 
-  // Subtle subsurface hydraulic flow chevrons
   ctx.strokeStyle = 'rgba(224, 242, 254, 0.58)';
   ctx.lineWidth = 2;
   for (let r = 0; r < 3; r++) {
@@ -373,7 +429,7 @@ function buildWaterSurfaceTexture(isSaline: boolean, maxAnisotropy: number): THR
   return tex;
 }
 
-/** Builds a sculpted 3D groundwater volume (undulating top water table + front side water sheets + meniscus rim). */
+/** Builds a sculpted 3D groundwater volume (deterministic relief-coupled water table + curtains + meniscus rim). */
 function buildGroundwaterVolumeGroup(
   mesh: SolidTerrainMeshData,
   composition: SubsurfaceComposition,
@@ -385,15 +441,15 @@ function buildGroundwaterVolumeGroup(
 ): THREE.Group {
   const group = new THREE.Group();
   const half = mesh.worldSize * 0.5;
-  const xMin = mode === 'cutaway' ? cutX + 0.02 : -half + 0.04;
+  const xMin = mode === 'cutaway' ? cutX + 0.012 : -half + 0.04;
   const xMax = half - 0.02;
-  const zMin = mode === 'cutaway' ? cutZ + 0.02 : -half + 0.04;
+  const zMin = mode === 'cutaway' ? cutZ + 0.012 : -half + 0.04;
   const zMax = half - 0.02;
 
-  const segs = mode === 'cutaway' ? 14 : isSoftwareGl ? 14 : 22;
+  const segs = mode === 'cutaway' ? 16 : isSoftwareGl ? 14 : 22;
   const aqBotY = Math.max(0.24, mesh.baseThickness * composition.aquifer.bottomPlinthFrac);
 
-  // 1. Undulating Water Table Top Surface
+  // 1. Relief-Coupled Water Table Top Surface (zero noise)
   const topVerts = new Float32Array((segs + 1) * (segs + 1) * 3);
   const topUvs = new Float32Array((segs + 1) * (segs + 1) * 2);
   const topIndices: number[] = [];
@@ -430,8 +486,7 @@ function buildGroundwaterVolumeGroup(
   waterTopGeo.computeVertexNormals();
 
   const waterTex = buildWaterSurfaceTexture(composition.groundwater.isSalineBelt, maxAnisotropy);
-  // Crystal-clear aquamarine translucency so underlying aquifer conduits and mineral beds remain sharply legible!
-  const waterOpacity = mode === 'cutaway' ? 0.46 : mode === 'exploded' ? 0.62 : 0.40;
+  const waterOpacity = mode === 'cutaway' ? 0.44 : mode === 'exploded' ? 0.6 : 0.38;
   const waterTopMat = isSoftwareGl
     ? new THREE.MeshStandardMaterial({
         map: waterTex,
@@ -459,10 +514,10 @@ function buildGroundwaterVolumeGroup(
   waterTopMesh.renderOrder = 4;
   group.add(waterTopMesh);
 
-  // 2. Translucent Water Body Vertical Front Curtains (volumetric water-lens depth without hiding rock below)
+  // 2. Translucent Water Body Vertical Front Curtains
   const curtainPos: number[] = [];
   const pushCurtainEdge = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => {
-    const bot = Math.min(aqBotY, y0 - 0.18, y1 - 0.18);
+    const bot = Math.min(aqBotY, y0 - 0.16, y1 - 0.16);
     curtainPos.push(
       x0, y0, z0, x0, bot, z0, x1, bot, z1,
       x0, y0, z0, x1, bot, z1, x1, y1, z1
@@ -500,7 +555,7 @@ function buildGroundwaterVolumeGroup(
     roughness: 0.22,
     metalness: 0.08,
     transparent: true,
-    opacity: mode === 'cutaway' ? 0.30 : 0.24,
+    opacity: mode === 'cutaway' ? 0.28 : 0.22,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
@@ -508,20 +563,19 @@ function buildGroundwaterVolumeGroup(
   curtainMesh.renderOrder = 3;
   group.add(curtainMesh);
 
-  // 3. Glowing Cyan Meniscus Rim Line along outer water perimeter + interior cutaway rock contact!
+  // 3. Meniscus Rim Line along outer water perimeter & interior cutaway rock contact
   const rimPts: THREE.Vector3[] = [];
   for (let c = 0; c <= segs; c++) {
     const i = (segs * (segs + 1) + c) * 3;
-    rimPts.push(new THREE.Vector3(topVerts[i], topVerts[i + 1] + 0.015, topVerts[i + 2]));
+    rimPts.push(new THREE.Vector3(topVerts[i], topVerts[i + 1] + 0.012, topVerts[i + 2]));
   }
   for (let r = segs - 1; r >= 0; r--) {
     const i = (r * (segs + 1) + segs) * 3;
-    rimPts.push(new THREE.Vector3(topVerts[i], topVerts[i + 1] + 0.015, topVerts[i + 2]));
+    rimPts.push(new THREE.Vector3(topVerts[i], topVerts[i + 1] + 0.012, topVerts[i + 2]));
   }
-  const rimGeo = new THREE.BufferGeometry().setFromPoints(rimPts);
   const rimLine = new THREE.Line(
-    rimGeo,
-    new THREE.LineBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.96 })
+    new THREE.BufferGeometry().setFromPoints(rimPts),
+    new THREE.LineBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.94 })
   );
   rimLine.renderOrder = 5;
   group.add(rimLine);
@@ -530,15 +584,15 @@ function buildGroundwaterVolumeGroup(
     const wallContactPts: THREE.Vector3[] = [];
     for (let r = segs; r >= 0; r--) {
       const i = r * (segs + 1) * 3;
-      wallContactPts.push(new THREE.Vector3(topVerts[i] + 0.015, topVerts[i + 1] + 0.016, topVerts[i + 2]));
+      wallContactPts.push(new THREE.Vector3(topVerts[i] + 0.01, topVerts[i + 1] + 0.012, topVerts[i + 2]));
     }
     for (let c = 1; c <= segs; c++) {
       const i = c * 3;
-      wallContactPts.push(new THREE.Vector3(topVerts[i], topVerts[i + 1] + 0.016, topVerts[i + 2] + 0.015));
+      wallContactPts.push(new THREE.Vector3(topVerts[i], topVerts[i + 1] + 0.012, topVerts[i + 2] + 0.01));
     }
     const wallContactLine = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(wallContactPts),
-      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.96 })
+      new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.95 })
     );
     wallContactLine.renderOrder = 5;
     group.add(wallContactLine);
@@ -548,10 +602,94 @@ function buildGroundwaterVolumeGroup(
 }
 
 /**
+ * Builds a sculpted BufferGeometry aquifer slab whose top surface conforms directly to
+ * `evaluateWaterTableY(wx, wz, mesh, composition)` down to `botY` — eliminating any air gap
+ * between the saturated aquifer matrix and the water table above.
+ */
+function buildConformingAquiferSlabGeometry(
+  xMin: number,
+  xMax: number,
+  zMin: number,
+  zMax: number,
+  botY: number,
+  segs: number,
+  mesh: SolidTerrainMeshData,
+  composition: SubsurfaceComposition
+): THREE.BufferGeometry {
+  const pos: number[] = [];
+
+  const gridTop = (r: number, c: number): [number, number, number] => {
+    const wx = xMin + (c / segs) * (xMax - xMin);
+    const wz = zMin + (r / segs) * (zMax - zMin);
+    const wy = Math.max(botY + 0.04, evaluateWaterTableY(wx, wz, mesh, composition) - 0.005);
+    return [wx, wy, wz];
+  };
+
+  // Top conforming surface (+Y) and flat bottom (-Y)
+  for (let r = 0; r < segs; r++) {
+    for (let c = 0; c < segs; c++) {
+      const [x00, y00, z00] = gridTop(r, c);
+      const [x10, y10, z10] = gridTop(r + 1, c);
+      const [x11, y11, z11] = gridTop(r + 1, c + 1);
+      const [x01, y01, z01] = gridTop(r, c + 1);
+
+      pos.push(
+        x00, y00, z00, x10, y10, z10, x11, y11, z11,
+        x00, y00, z00, x11, y11, z11, x01, y01, z01
+      );
+      pos.push(
+        x00, botY, z00, x11, botY, z11, x10, botY, z10,
+        x00, botY, z00, x01, botY, z01, x11, botY, z11
+      );
+    }
+  }
+
+  const pushSide = (
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number
+  ) => {
+    pos.push(
+      ax, ay, az, ax, botY, az, bx, botY, bz,
+      ax, ay, az, bx, botY, bz, bx, by, bz
+    );
+  };
+
+  // South side (r = segs)
+  for (let c = 0; c < segs; c++) {
+    const [ax, ay, az] = gridTop(segs, c);
+    const [bx, by, bz] = gridTop(segs, c + 1);
+    pushSide(ax, ay, az, bx, by, bz);
+  }
+  // East side (c = segs)
+  for (let r = segs; r > 0; r--) {
+    const [ax, ay, az] = gridTop(r, segs);
+    const [bx, by, bz] = gridTop(r - 1, segs);
+    pushSide(ax, ay, az, bx, by, bz);
+  }
+  // North side (r = 0)
+  for (let c = segs; c > 0; c--) {
+    const [ax, ay, az] = gridTop(0, c);
+    const [bx, by, bz] = gridTop(0, c - 1);
+    pushSide(ax, ay, az, bx, by, bz);
+  }
+  // West side (c = 0)
+  for (let r = 0; r < segs; r++) {
+    const [ax, ay, az] = gridTop(r, 0);
+    const [bx, by, bz] = gridTop(r + 1, 0);
+    pushSide(ax, ay, az, bx, by, bz);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
  * Builds composite 3D Aquifer Formation geometry:
- * - Porous/fractured aquifer stratum body
- * - Archetype-specific hydrogeological conduits (fracture tubes, gravel/laterite pores, sandstone channels)
- * - Architectural monitoring piezometer well tube descending from the terrain into the water table
+ * - Conforming saturated aquifer stratum body (top vertices follow `evaluateWaterTableY`, zero air gap)
+ * - Archetype-specific hydrogeological conduits
+ * - Monitoring piezometer placed strictly inside intact solid rock (`computePiezometerPosition`)
  */
 function buildAquiferFormationGroup(
   mesh: SolidTerrainMeshData,
@@ -562,26 +700,36 @@ function buildAquiferFormationGroup(
 ): THREE.Group {
   const group = new THREE.Group();
   const half = mesh.worldSize * 0.5;
-  const xMin = mode === 'cutaway' ? cutX + 0.06 : -half + 0.25;
-  const xMax = half - 0.08;
-  const zMin = mode === 'cutaway' ? cutZ + 0.06 : -half + 0.25;
-  const zMax = half - 0.08;
+  const xMin = mode === 'cutaway' ? cutX + 0.04 : -half + 0.2;
+  const xMax = half - 0.06;
+  const zMin = mode === 'cutaway' ? cutZ + 0.04 : -half + 0.2;
+  const zMax = half - 0.06;
   const spanX = Math.max(0.5, xMax - xMin);
   const spanZ = Math.max(0.5, zMax - zMin);
   const cx = (xMin + xMax) * 0.5;
   const cz = (zMin + zMax) * 0.5;
 
-  const topY = mesh.baseThickness * composition.aquifer.topPlinthFrac - 0.04;
   const botY = Math.max(0.22, mesh.baseThickness * composition.aquifer.bottomPlinthFrac);
-  const midY = (topY + botY) * 0.5;
-  const thick = Math.max(0.18, topY - botY);
+  const centerTopY = evaluateWaterTableY(cx, cz, mesh, composition);
+  const midY = (centerTopY + botY) * 0.5;
+  const thick = Math.max(0.18, centerTopY - botY);
 
   const conduitColor = new THREE.Color(composition.aquifer.conduitColorHex);
   const aquiferColor = new THREE.Color(composition.aquifer.colorHex);
 
-  // 1. Saturated Porous Aquifer Matrix Block (slightly recessed inside water curtain)
+  // 1. Conforming Saturated Porous Aquifer Matrix (top conforms flush to evaluateWaterTableY — zero air gap!)
+  const slabGeo = buildConformingAquiferSlabGeometry(
+    xMin,
+    xMax,
+    zMin,
+    zMax,
+    botY,
+    mode === 'cutaway' ? 12 : 14,
+    mesh,
+    composition
+  );
   const slabMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(spanX - 0.06, thick * 0.85, spanZ - 0.06),
+    slabGeo,
     new THREE.MeshStandardMaterial({
       color: aquiferColor,
       roughness: 0.72,
@@ -591,46 +739,44 @@ function buildAquiferFormationGroup(
       depthWrite: false,
     })
   );
-  slabMesh.position.set(cx, midY, cz);
   slabMesh.renderOrder = 2;
   group.add(slabMesh);
 
   // 2. Archetype-Specific 3D Hydrogeological Structures
   const arch = composition.aquifer.archetype;
   if (arch === 'fractured_basalt' || arch === 'crystalline') {
-    // Glowing 3D groundwater fracture-vein conduits using TubeGeometry
     const conduitMat = new THREE.MeshStandardMaterial({
       color: conduitColor,
       emissive: aquiferColor,
-      emissiveIntensity: 0.45,
+      emissiveIntensity: 0.42,
       roughness: 0.24,
       metalness: 0.15,
     });
-    const veinCount = mode === 'cutaway' ? 5 : 9;
+    const veinCount = mode === 'cutaway' ? 5 : 8;
     for (let i = 0; i < veinCount; i++) {
       const t = (i + 0.5) / veinCount;
-      const p0 = new THREE.Vector3(
-        xMin + 0.15,
-        midY + (seeded01(i * 3.7) - 0.5) * thick * 0.55,
-        zMin + t * (spanZ - 0.3) + 0.15
-      );
-      const p1 = new THREE.Vector3(
-        cx + (seeded01(i * 7.1) - 0.5) * spanX * 0.35,
-        midY + (seeded01(i * 11.3) - 0.5) * thick * 0.45,
-        cz + (seeded01(i * 5.9) - 0.5) * spanZ * 0.45
-      );
-      const p2 = new THREE.Vector3(
-        xMax - 0.12,
-        midY + (seeded01(i * 13.1) - 0.5) * thick * 0.55,
-        zMin + ((1 - t * 0.65) * (spanZ - 0.3)) + 0.15
-      );
-      const curve = new THREE.CatmullRomCurve3([p0, p1, p2]);
-      const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.042, 7, false), conduitMat);
+      const p0x = xMin + 0.15;
+      const p0z = zMin + t * (spanZ - 0.3) + 0.15;
+      const p1x = cx + (seeded01(i * 7.1) - 0.5) * spanX * 0.35;
+      const p1z = cz + (seeded01(i * 5.9) - 0.5) * spanZ * 0.45;
+      const p2x = xMax - 0.12;
+      const p2z = zMin + (1 - t * 0.65) * (spanZ - 0.3) + 0.15;
+
+      const yAt = (wx: number, wz: number, frac: number) => {
+        const localTop = evaluateWaterTableY(wx, wz, mesh, composition) - 0.06;
+        return botY + Math.max(0.05, localTop - botY) * frac;
+      };
+
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(p0x, yAt(p0x, p0z, 0.35 + seeded01(i * 3.7) * 0.35), p0z),
+        new THREE.Vector3(p1x, yAt(p1x, p1z, 0.35 + seeded01(i * 11.3) * 0.35), p1z),
+        new THREE.Vector3(p2x, yAt(p2x, p2z, 0.35 + seeded01(i * 13.1) * 0.35), p2z),
+      ]);
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.04, 7, false), conduitMat);
       group.add(tube);
     }
   } else if (arch === 'alluvial' || arch === 'laterite') {
-    // InstancedMesh of permeable gravel/pebble/vesicle water pockets
-    const count = mode === 'cutaway' ? 38 : 68;
+    const count = mode === 'cutaway' ? 36 : 64;
     const pocketGeo = new THREE.IcosahedronGeometry(0.11, 0);
     const pocketMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -643,18 +789,20 @@ function buildAquiferFormationGroup(
     const dummy = new THREE.Object3D();
     const colorTmp = new THREE.Color();
     for (let i = 0; i < count; i++) {
-      dummy.position.set(
-        xMin + 0.2 + seeded01(i * 4.1) * (spanX - 0.4),
-        botY + 0.06 + seeded01(i * 9.7) * Math.max(0.08, thick - 0.12),
-        zMin + 0.2 + seeded01(i * 6.3) * (spanZ - 0.4)
-      );
+      const px = xMin + 0.2 + seeded01(i * 4.1) * (spanX - 0.4);
+      const pz = zMin + 0.2 + seeded01(i * 6.3) * (spanZ - 0.4);
+      const localTop = evaluateWaterTableY(px, pz, mesh, composition) - 0.06;
+      const py = botY + 0.05 + seeded01(i * 9.7) * Math.max(0.06, localTop - botY - 0.06);
+      dummy.position.set(px, py, pz);
       dummy.rotation.set(seeded01(i) * Math.PI, seeded01(i * 2) * Math.PI, 0);
-      const sx = 0.85 + seeded01(i * 13.3) * 0.9;
-      const sy = 0.45 + seeded01(i * 5.1) * 0.35;
+      const sx = 0.85 + seeded01(i * 13.3) * 0.85;
+      const sy = 0.45 + seeded01(i * 5.1) * 0.32;
       dummy.scale.set(sx, sy, sx * 0.9);
       dummy.updateMatrix();
       inst.setMatrixAt(i, dummy.matrix);
-      colorTmp.setHex(i % 3 === 0 ? 0x38bdf8 : i % 2 === 0 ? 0x0ea5e9 : arch === 'laterite' ? 0xb45309 : 0xc2b28f);
+      colorTmp.setHex(
+        i % 3 === 0 ? 0x38bdf8 : i % 2 === 0 ? 0x0ea5e9 : arch === 'laterite' ? 0xb45309 : 0xc2b28f
+      );
       inst.setColorAt(i, colorTmp);
     }
     inst.instanceMatrix.needsUpdate = true;
@@ -662,12 +810,11 @@ function buildAquiferFormationGroup(
     inst.computeBoundingSphere();
     group.add(inst);
   } else {
-    // Gondwana Sandstone / Limestone confined porous aquifer channels (layered translucent bars + karst tubes)
     const layerCount = 3;
     for (let l = 0; l < layerCount; l++) {
       const ly = botY + ((l + 0.5) / layerCount) * thick;
       const band = new THREE.Mesh(
-        new THREE.BoxGeometry(spanX - 0.18, thick * 0.18, spanZ - 0.18),
+        new THREE.BoxGeometry(spanX - 0.16, thick * 0.18, spanZ - 0.16),
         new THREE.MeshStandardMaterial({
           color: l % 2 === 0 ? conduitColor : aquiferColor,
           roughness: 0.45,
@@ -681,51 +828,46 @@ function buildAquiferFormationGroup(
     }
   }
 
-  // 3. Architectural Hydrogeological Monitoring Piezometer Column (Cutaway & X-Ray modes only)
+  // 3. Monitoring Piezometer Column anchored strictly inside intact solid rock (`x < cutX && z < cutZ` in cutaway)
   if (mode === 'cutaway' || mode === 'xray') {
-    const wellX = mode === 'cutaway' ? cutX + spanX * 0.24 : 2.1;
-    const wellZ = mode === 'cutaway' ? cutZ + spanZ * 0.24 : 2.1;
-    const surfY = mesh.groundHeightAt(wellX, wellZ);
-    const wtY = evaluateWaterTableY(wellX, wellZ, mesh, composition);
-    const wellH = Math.max(0.5, surfY - botY + 0.16);
+    const piezo = computePiezometerPosition(mesh, composition, cutX, cutZ, mode);
+    const wellH = Math.max(0.5, piezo.surfaceY - botY + 0.12);
 
     const wellGroup = new THREE.Group();
     const pipe = new THREE.Mesh(
       new THREE.CylinderGeometry(0.052, 0.052, wellH, 10),
       new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.34, metalness: 0.72 })
     );
-    pipe.position.set(wellX, botY + wellH * 0.5, wellZ);
+    pipe.position.set(piezo.x, botY + wellH * 0.5, piezo.z);
     wellGroup.add(pipe);
 
-    // Subtle brushed-brass depth gauge rings along the piezometer column
     const ringMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.3, metalness: 0.8 });
     for (const frac of [0.35, 0.72]) {
       const band = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.068, 0.04, 10), ringMat);
-      band.position.set(wellX, botY + wellH * frac, wellZ);
+      band.position.set(piezo.x, botY + wellH * frac, piezo.z);
       wellGroup.add(band);
     }
 
-    // Glowing cyan water-level collar right at the exact water table intersection
     const wtRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.17, 0.032, 8, 20),
+      new THREE.TorusGeometry(0.16, 0.03, 8, 20),
       new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
         emissive: 0x0284c7,
-        emissiveIntensity: 0.65,
+        emissiveIntensity: 0.6,
         roughness: 0.2,
         metalness: 0.2,
       })
     );
     wtRing.rotation.x = Math.PI / 2;
-    wtRing.position.set(wellX, wtY + 0.02, wellZ);
+    wtRing.position.set(piezo.x, piezo.waterTableY + 0.02, piezo.z);
     wellGroup.add(wtRing);
 
-    // Wellhead cap just above surface
+    // Wellhead collar anchored flush to `groundHeightAt(piezo.x, piezo.z)`
     const cap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.11, 0.09, 0.11, 10),
+      new THREE.CylinderGeometry(0.11, 0.09, 0.12, 10),
       new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.28, metalness: 0.35 })
     );
-    cap.position.set(wellX, surfY + 0.12, wellZ);
+    cap.position.set(piezo.x, piezo.surfaceY + 0.06, piezo.z);
     wellGroup.add(cap);
 
     group.add(wellGroup);
@@ -735,13 +877,9 @@ function buildAquiferFormationGroup(
 }
 
 /**
- * Builds composite 3D procedural Mineral Deposits & Ore Formations embedded at their real geological depth:
- * - Coal / Limestone seams -> sculpted multi-layered bedded ledges
- * - Bauxite / Silica lenses -> nodular undulating plateau pods
- * - Iron Ore / Chromite lodes -> faceted metallic crystalline ore bodies
- * - Manganese / Kyanite / Copper veins -> dipping 3D TubeGeometry veins studded with crystals
- * - Zeolite / Fluorite geodes -> cavity rim rings + sparkling crystal clusters
- * - Deccan Basalt host -> architectural hexagonal columnar basalt pillars
+ * Builds composite 3D procedural Mineral Deposits & Ore Formations at the exact world-Y returned
+ * by `mineralWorldY(spec, mesh.baseThickness)` — identical to the geological wall stripes.
+ * Multiple seams are staggered in horizontal X/Z bench footprints ONLY (never overriding Y).
  */
 function buildMineralDepositsGroup(
   mesh: SolidTerrainMeshData,
@@ -765,20 +903,19 @@ function buildMineralDepositsGroup(
   let seamStepIdx = 0;
 
   composition.minerals.forEach((spec: MineralFormationSpec, mIdx: number) => {
-    const rawCenterY =
+    // Single source of truth for vertical depth — matches buildDynamicStrataTexture identically
+    const targetY =
       mode === 'exploded'
         ? 0.24 + mIdx * 0.16
-        : Math.max(0.28, Math.min(mesh.baseThickness - 0.18, mesh.baseThickness * (1 - spec.depthFrac)));
-    const thick = Math.max(0.18, mesh.baseThickness * spec.thicknessFrac);
+        : mineralWorldY(spec, mesh.baseThickness);
+    const thick = Math.max(0.16, mesh.baseThickness * spec.thicknessFrac);
 
-    // In Cutaway mode, shallow above-water formations (Laterite Cap / Bauxite) embed flush into the two interior
-    // cut rock faces instead of floating detached over the open water pool!
-    const embedInCutawayWall = mode === 'cutaway' && rawCenterY > waterTableBaseY - 0.04;
+    const embedInCutawayWall = mode === 'cutaway' && targetY > waterTableBaseY - 0.04;
 
     const primaryMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(spec.colorHex),
       emissive: spec.emissiveHex ? new THREE.Color(spec.emissiveHex) : new THREE.Color(0x000000),
-      emissiveIntensity: spec.emissiveHex ? 0.38 : 0,
+      emissiveIntensity: spec.emissiveHex ? 0.36 : 0,
       roughness: spec.roughness,
       metalness: spec.metalness,
     });
@@ -786,7 +923,7 @@ function buildMineralDepositsGroup(
     const accentMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(spec.accentHex),
       emissive: spec.emissiveHex ? new THREE.Color(spec.emissiveHex) : new THREE.Color(0x000000),
-      emissiveIntensity: spec.emissiveHex ? 0.24 : 0,
+      emissiveIntensity: spec.emissiveHex ? 0.22 : 0,
       roughness: Math.max(0.14, spec.roughness - 0.22),
       metalness: Math.min(0.92, spec.metalness + 0.25),
     });
@@ -794,39 +931,35 @@ function buildMineralDepositsGroup(
     const formationGroup = new THREE.Group();
 
     if (spec.geometryKind === 'seam') {
-      // Terraced stepped geological seams (Coal Seam / Limestone): step each seam cleanly so multiple seams never hide each other!
+      // Stagger multiple seams in horizontal X/Z bench extent ONLY — keep Y strictly at targetY!
       const step = seamStepIdx++;
-      const benchScaleX = mode === 'cutaway' ? (step === 0 ? 0.94 : 0.56) : 0.94;
-      const benchScaleZ = mode === 'cutaway' ? (step === 0 ? 0.94 : 0.56) : 0.94;
-      const benchW = spanX * benchScaleX;
-      const benchD = spanZ * benchScaleZ;
+      const benchScale = mode === 'cutaway' ? (step === 0 ? 0.94 : 0.58) : 0.94;
+      const benchW = spanX * benchScale;
+      const benchD = spanZ * benchScale;
       const benchCX = mode === 'cutaway' ? xMin + benchW * 0.5 : cx;
       const benchCZ = mode === 'cutaway' ? zMin + benchD * 0.5 : cz;
-      const seamY = mode === 'cutaway' ? (step === 0 ? 0.44 : 0.82) : rawCenterY;
-      const seamH = Math.max(0.24, thick * 1.15);
+      const seamH = Math.max(0.2, thick);
 
       const mainSlab = new THREE.Mesh(new THREE.BoxGeometry(benchW, seamH, benchD), primaryMat);
-      mainSlab.position.set(benchCX, seamY, benchCZ);
+      mainSlab.position.set(benchCX, targetY, benchCZ);
       formationGroup.add(mainSlab);
 
-      // Crisp specular parting cap + bright bedding trim so Coal & Limestone read unmistakably under water
       const rimStrip = new THREE.Mesh(
-        new THREE.BoxGeometry(benchW + 0.04, seamH * 0.22, benchD + 0.04),
+        new THREE.BoxGeometry(benchW + 0.03, seamH * 0.2, benchD + 0.03),
         accentMat
       );
-      rimStrip.position.set(benchCX, seamY + seamH * 0.52, benchCZ);
+      rimStrip.position.set(benchCX, targetY + seamH * 0.5, benchCZ);
       formationGroup.add(rimStrip);
 
-      // Fractured blocky coal / limestone outcrops stepping along the exposed SE terrace rim
       const chunkCount = mode === 'cutaway' ? 6 : 10;
       for (let i = 0; i < chunkCount; i++) {
-        const w = 0.34 + seeded01(mIdx * 13 + i) * 0.42;
-        const d = 0.30 + seeded01(mIdx * 19 + i) * 0.38;
-        const h = seamH * (0.85 + seeded01(i * 5) * 0.55);
+        const w = 0.32 + seeded01(mIdx * 13 + i) * 0.38;
+        const d = 0.28 + seeded01(mIdx * 19 + i) * 0.34;
+        const h = seamH * (0.75 + seeded01(i * 5) * 0.35);
         const block = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), i % 2 === 0 ? accentMat : primaryMat);
         block.position.set(
           xMin + 0.22 + seeded01(i * 7.3 + mIdx) * Math.max(0.3, benchW - 0.32),
-          seamY + h * 0.22,
+          targetY,
           zMin + 0.22 + seeded01(i * 11.9 + mIdx) * Math.max(0.3, benchD - 0.32)
         );
         block.rotation.y = (seeded01(i * 2.3) - 0.5) * 0.35;
@@ -834,33 +967,29 @@ function buildMineralDepositsGroup(
       }
     } else if (spec.geometryKind === 'lens') {
       if (embedInCutawayWall) {
-        // Embed plateau Laterite / Bauxite lenses cleanly along the two interior cutaway rock walls (never floating!)
         const wallLedges = 4;
         for (let i = 0; i < wallLedges; i++) {
           const t = (i + 0.5) / wallLedges;
-          // Along Z-cut interior face (z = cutZ)
-          const podZ = new THREE.Mesh(new THREE.DodecahedronGeometry(0.46 + seeded01(i * 3.1) * 0.16, 1), primaryMat);
-          podZ.scale.set(1.55, 0.36, 0.55);
-          podZ.position.set(xMin + t * (spanX - 0.5) + 0.25, rawCenterY + (seeded01(i * 4.3) - 0.5) * 0.12, cutZ + 0.08);
+          const podZ = new THREE.Mesh(new THREE.DodecahedronGeometry(0.42 + seeded01(i * 3.1) * 0.14, 1), primaryMat);
+          podZ.scale.set(1.5, 0.34, 0.52);
+          podZ.position.set(xMin + t * (spanX - 0.5) + 0.25, targetY, cutZ + 0.08);
           formationGroup.add(podZ);
 
-          // Along X-cut interior face (x = cutX)
-          const podX = new THREE.Mesh(new THREE.DodecahedronGeometry(0.46 + seeded01(i * 6.7) * 0.16, 1), primaryMat);
-          podX.scale.set(0.55, 0.36, 1.55);
-          podX.position.set(cutX + 0.08, rawCenterY + (seeded01(i * 5.9) - 0.5) * 0.12, zMin + t * (spanZ - 0.5) + 0.25);
+          const podX = new THREE.Mesh(new THREE.DodecahedronGeometry(0.42 + seeded01(i * 6.7) * 0.14, 1), primaryMat);
+          podX.scale.set(0.52, 0.34, 1.5);
+          podX.position.set(cutX + 0.08, targetY, zMin + t * (spanZ - 0.5) + 0.25);
           formationGroup.add(podX);
         }
-        // Highlighted pisolitic nodules studded along both interior rock ledges
         const nodCount = 12;
-        const nodules = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.11, 0), accentMat, nodCount);
+        const nodules = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.1, 0), accentMat, nodCount);
         const dummy = new THREE.Object3D();
         for (let i = 0; i < nodCount; i++) {
           const onZ = i % 2 === 0;
-          const t = ((Math.floor(i / 2) + 0.4) / (nodCount / 2));
+          const t = (Math.floor(i / 2) + 0.4) / (nodCount / 2);
           dummy.position.set(
-            onZ ? xMin + 0.2 + t * (spanX - 0.4) : cutX + 0.16,
-            rawCenterY + (seeded01(i * 2.7) - 0.5) * 0.18,
-            onZ ? cutZ + 0.16 : zMin + 0.2 + t * (spanZ - 0.4)
+            onZ ? xMin + 0.2 + t * (spanX - 0.4) : cutX + 0.15,
+            targetY,
+            onZ ? cutZ + 0.15 : zMin + 0.2 + t * (spanZ - 0.4)
           );
           dummy.rotation.set(seeded01(i) * Math.PI, seeded01(i * 3) * Math.PI, 0);
           dummy.scale.set(1.1, 0.72, 1.1);
@@ -871,74 +1000,70 @@ function buildMineralDepositsGroup(
         nodules.computeBoundingSphere();
         formationGroup.add(nodules);
       } else {
-        // Full-footprint nodular plateau pods (X-Ray / Exploded / deeper Silica lenses)
         const podCount = mode === 'cutaway' ? 4 : 6;
         for (let i = 0; i < podCount; i++) {
-          const pod = new THREE.Mesh(new THREE.DodecahedronGeometry(0.58 + seeded01(i * 3.7) * 0.26, 1), primaryMat);
-          pod.scale.set(1.4, 0.34, 1.2);
+          const pod = new THREE.Mesh(new THREE.DodecahedronGeometry(0.54 + seeded01(i * 3.7) * 0.22, 1), primaryMat);
+          pod.scale.set(1.35, 0.34, 1.15);
           pod.position.set(
             xMin + 0.45 + seeded01(i * 8.1 + mIdx) * Math.max(0.4, spanX - 0.9),
-            rawCenterY + (seeded01(i * 4.3) - 0.5) * 0.12,
+            targetY,
             zMin + 0.45 + seeded01(i * 12.7 + mIdx) * Math.max(0.4, spanZ - 0.9)
           );
           formationGroup.add(pod);
         }
       }
     } else if (spec.geometryKind === 'lode') {
-      // Bold Grounded Metallic Crystalline Ore Lodes (Hematite Iron Ore / Chromite) rising from bedrock floor
+      // Grounded metallic ore lodes centered strictly at targetY = mineralWorldY(spec, baseThickness)
       const clusterCount = mode === 'cutaway' ? 7 : 10;
       for (let i = 0; i < clusterCount; i++) {
-        // Spread prominently toward the outer SE foreground in cutaway mode so iron ore never gets buried behind benches
         const bx =
           mode === 'cutaway'
-            ? xMin + spanX * (0.28 + seeded01(i * 5.3 + mIdx * 11) * 0.66)
+            ? xMin + spanX * (0.28 + seeded01(i * 5.3 + mIdx * 11) * 0.64)
             : xMin + 0.4 + seeded01(i * 5.3 + mIdx * 11) * Math.max(0.5, spanX - 0.8);
         const bz =
           mode === 'cutaway'
-            ? zMin + spanZ * (0.28 + seeded01(i * 9.7 + mIdx * 7) * 0.66)
+            ? zMin + spanZ * (0.28 + seeded01(i * 9.7 + mIdx * 7) * 0.64)
             : zMin + 0.4 + seeded01(i * 9.7 + mIdx * 7) * Math.max(0.5, spanZ - 0.8);
-        const by = mode === 'cutaway' ? 0.56 + seeded01(i * 3.9) * 0.42 : rawCenterY + (seeded01(i * 3.9) - 0.5) * 0.24;
 
-        const core = new THREE.Mesh(new THREE.DodecahedronGeometry(0.40 + seeded01(i * 4.1) * 0.22, 0), primaryMat);
-        core.scale.set(1.25, 0.92, 1.15);
-        core.position.set(bx, by, bz);
+        const core = new THREE.Mesh(new THREE.DodecahedronGeometry(0.36 + seeded01(i * 4.1) * 0.18, 0), primaryMat);
+        core.scale.set(1.2, 0.78, 1.1);
+        core.position.set(bx, targetY, bz);
         core.rotation.set(seeded01(i) * 1.2, seeded01(i * 2) * 2.1, 0.3);
         formationGroup.add(core);
 
         for (let k = 0; k < 2; k++) {
-          const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.20 + k * 0.05, 0), accentMat);
+          const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.16 + k * 0.04, 0), accentMat);
           crystal.position.set(
-            bx + (k === 0 ? 0.24 : -0.20),
-            by + 0.24 + k * 0.08,
-            bz + (k === 0 ? 0.18 : -0.16)
+            bx + (k === 0 ? 0.22 : -0.18),
+            targetY + (k === 0 ? 0.14 : -0.1),
+            bz + (k === 0 ? 0.16 : -0.14)
           );
           crystal.rotation.set(0.4 + k, 0.9 * i, 0.3);
           formationGroup.add(crystal);
         }
       }
     } else if (spec.geometryKind === 'vein') {
-      // Dipping branching 3D metallic mineral veins (Manganese / Kyanite / Copper-Gold)
       const veinCount = mode === 'cutaway' ? 4 : 6;
       for (let i = 0; i < veinCount; i++) {
         const t = (i + 0.5) / veinCount;
-        const start = new THREE.Vector3(xMin + 0.12, Math.max(0.24, rawCenterY - 0.24), zMin + t * (spanZ - 0.4) + 0.2);
+        const start = new THREE.Vector3(xMin + 0.12, Math.max(0.24, targetY - thick * 0.45), zMin + t * (spanZ - 0.4) + 0.2);
         const mid = new THREE.Vector3(
           cx + (seeded01(i * 7.7 + mIdx) - 0.5) * spanX * 0.35,
-          rawCenterY + 0.14,
+          targetY,
           cz + (seeded01(i * 4.9 + mIdx) - 0.5) * spanZ * 0.35
         );
         const end = new THREE.Vector3(
           xMax - 0.14,
-          Math.min(waterTableBaseY - 0.08, rawCenterY + 0.32),
+          Math.min(waterTableBaseY - 0.08, targetY + thick * 0.45),
           zMin + (1 - t * 0.5) * (spanZ - 0.4) + 0.2
         );
         const curve = new THREE.CatmullRomCurve3([start, mid, end]);
-        const veinMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.105, 7, false), primaryMat);
+        const veinMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.095, 7, false), primaryMat);
         formationGroup.add(veinMesh);
 
         for (const frac of [0.28, 0.58, 0.84]) {
           const pt = curve.getPoint(frac);
-          const node = new THREE.Mesh(new THREE.OctahedronGeometry(0.17, 0), accentMat);
+          const node = new THREE.Mesh(new THREE.OctahedronGeometry(0.15, 0), accentMat);
           node.position.copy(pt);
           node.rotation.set(frac * 3, i * 1.4, 0.5);
           formationGroup.add(node);
@@ -949,32 +1074,31 @@ function buildMineralDepositsGroup(
       for (let i = 0; i < geodeCount; i++) {
         const gx = xMin + 0.3 + seeded01(i * 8.3 + mIdx) * Math.max(0.4, spanX - 0.6);
         const gz = zMin + 0.3 + seeded01(i * 5.7 + mIdx) * Math.max(0.4, spanZ - 0.6);
-        const gy = Math.min(waterTableBaseY - 0.1, rawCenterY) + (seeded01(i * 3.3) - 0.5) * 0.22;
 
-        const rim = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.07, 8, 14), primaryMat);
-        rim.position.set(gx, gy, gz);
+        const rim = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.065, 8, 14), primaryMat);
+        rim.position.set(gx, targetY, gz);
         rim.rotation.set(Math.PI * 0.35, i * 0.8, 0.2);
         formationGroup.add(rim);
 
-        const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), accentMat);
-        crystal.position.set(gx, gy, gz);
+        const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.15, 0), accentMat);
+        crystal.position.set(gx, targetY, gz);
         crystal.rotation.set(0.6, i * 1.1, 0.4);
         formationGroup.add(crystal);
       }
     } else {
-      // Architectural Hexagonal Columnar Deccan Trap Basalt pillars (honest host rock for non-mining districts)
-      const colGeo = new THREE.CylinderGeometry(0.28, 0.30, 1.0, 6);
-      const count = mode === 'cutaway' ? 22 : 26;
+      // Hexagonal Columnar Deccan Trap Basalt host columns centered at targetY
+      const colGeo = new THREE.CylinderGeometry(0.27, 0.29, 1.0, 6);
+      const count = mode === 'cutaway' ? 20 : 26;
       const inst = new THREE.InstancedMesh(colGeo, primaryMat, count);
       const dummy = new THREE.Object3D();
       const tint = new THREE.Color();
       for (let i = 0; i < count; i++) {
-        const colH = 0.55 + seeded01(i * 5.7) * 0.58;
+        const colH = Math.max(0.32, thick * (1.4 + seeded01(i * 5.7) * 0.8));
         const bx = xMin + 0.32 + seeded01(i * 7.3) * Math.max(0.4, spanX - 0.64);
         const bz = zMin + 0.32 + seeded01(i * 11.1) * Math.max(0.4, spanZ - 0.64);
-        dummy.position.set(bx, 0.14 + colH * 0.5, bz);
+        dummy.position.set(bx, Math.max(0.22 + colH * 0.5, targetY), bz);
         dummy.rotation.set(0, (i % 6) * (Math.PI / 6), 0);
-        dummy.scale.set(0.88 + seeded01(i * 3.1) * 0.34, colH, 0.88 + seeded01(i * 3.1) * 0.34);
+        dummy.scale.set(0.88 + seeded01(i * 3.1) * 0.3, colH, 0.88 + seeded01(i * 3.1) * 0.3);
         dummy.updateMatrix();
         inst.setMatrixAt(i, dummy.matrix);
         tint.setHex(i % 4 === 0 ? 0x676d7a : i % 2 === 0 ? 0x4f535e : 0x3f424c);
@@ -1025,8 +1149,8 @@ export function buildComposedTerrainAssembly(params: {
 
   const root = new THREE.Group();
   const half = solidMesh.worldSize * 0.5;
-  const strataTex = buildDynamicStrataTexture(solidMesh, composition, visibility, maxAnisotropy);
-  const cutaway = buildCutawayTerrainGeometry(solidMesh, 0.52);
+  const safeCutFrac = computeSafeCutFraction(solidMesh.worldSize, solidMesh.resolution);
+  const cutaway = buildCutawayTerrainGeometry(solidMesh, safeCutFrac);
 
   const createFullTopGeo = () => {
     const geo = new THREE.BufferGeometry();
@@ -1041,7 +1165,22 @@ export function buildComposedTerrainAssembly(params: {
   let surfaceLiftY = 0;
 
   if (mode === 'cutaway') {
-    // 1. Cutaway Top Sculpted Surface (75% opaque terrain + hairline ghost wireframe over the removed SE corner)
+    const outerStrataTex = buildDynamicStrataTexture(
+      solidMesh,
+      composition,
+      visibility,
+      maxAnisotropy,
+      (u) => outerWallCoordAtU(u, solidMesh.worldSize)
+    );
+    const innerStrataTex = buildDynamicStrataTexture(
+      solidMesh,
+      composition,
+      visibility,
+      maxAnisotropy,
+      (u) => innerWallCoordAtU(u, solidMesh.worldSize, cutaway.cutWorldX, cutaway.cutWorldZ)
+    );
+
+    // 1. Cutaway Top Sculpted Surface (true-scale DEM relief)
     const cutTopGeo = new THREE.BufferGeometry();
     cutTopGeo.setAttribute('position', new THREE.BufferAttribute(cutaway.cutTopPositions, 3));
     cutTopGeo.setAttribute('uv', new THREE.BufferAttribute(cutaway.cutTopUvs, 2));
@@ -1061,18 +1200,19 @@ export function buildComposedTerrainAssembly(params: {
     root.add(cutTopMesh);
     raycastTopMesh = cutTopMesh;
 
-    // 2. Cutaway Outer + Exposed Interior Cross-Section Geological Walls
-    const wallMat = new THREE.MeshStandardMaterial({
-      map: strataTex,
-      roughness: 0.86,
-      metalness: 0.06,
-    });
-
+    // 2. Cutaway Outer + Exposed Interior Cross-Section Walls (each with exact per-column waterlines)
     const outerWallGeo = new THREE.BufferGeometry();
     outerWallGeo.setAttribute('position', new THREE.BufferAttribute(cutaway.cutOuterWallPositions, 3));
     outerWallGeo.setAttribute('normal', new THREE.BufferAttribute(cutaway.cutOuterWallNormals, 3));
     outerWallGeo.setAttribute('uv', new THREE.BufferAttribute(cutaway.cutOuterWallUvs, 2));
-    const outerWallMesh = new THREE.Mesh(outerWallGeo, wallMat);
+    const outerWallMesh = new THREE.Mesh(
+      outerWallGeo,
+      new THREE.MeshStandardMaterial({
+        map: outerStrataTex,
+        roughness: 0.86,
+        metalness: 0.06,
+      })
+    );
     outerWallMesh.castShadow = !isSoftwareGl;
     outerWallMesh.receiveShadow = !isSoftwareGl;
     root.add(outerWallMesh);
@@ -1081,61 +1221,96 @@ export function buildComposedTerrainAssembly(params: {
     innerWallGeo.setAttribute('position', new THREE.BufferAttribute(cutaway.cutInnerWallPositions, 3));
     innerWallGeo.setAttribute('normal', new THREE.BufferAttribute(cutaway.cutInnerWallNormals, 3));
     innerWallGeo.setAttribute('uv', new THREE.BufferAttribute(cutaway.cutInnerWallUvs, 2));
-    const innerWallMesh = new THREE.Mesh(innerWallGeo, wallMat.clone());
+    const innerWallMesh = new THREE.Mesh(
+      innerWallGeo,
+      new THREE.MeshStandardMaterial({
+        map: innerStrataTex,
+        roughness: 0.86,
+        metalness: 0.06,
+      })
+    );
     innerWallMesh.receiveShadow = !isSoftwareGl;
     root.add(innerWallMesh);
 
-    // 3. Exposed Stepped Bedrock Floor inside the SE Cutaway Cavity (anchored flush at y = 0..0.20)
-    const cavityW = half - cutaway.cutWorldX;
-    const cavityD = half - cutaway.cutWorldZ;
+    // 3. Exposed Bedrock Floor strictly inside the SE Cutaway Cavity (offset from inner walls to prevent Z-fighting)
+    const cavityW = Math.max(0.05, half - cutaway.cutWorldX - 0.004);
+    const cavityD = Math.max(0.05, half - cutaway.cutWorldZ - 0.004);
     const bedrockFloor = new THREE.Mesh(
       new THREE.BoxGeometry(cavityW, 0.2, cavityD),
       new THREE.MeshStandardMaterial({
         color: new THREE.Color(composition.bedrockColorHex),
         roughness: 0.9,
         metalness: 0.08,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
       })
     );
-    bedrockFloor.position.set(cutaway.cutWorldX + cavityW * 0.5, 0.1, cutaway.cutWorldZ + cavityD * 0.5);
+    bedrockFloor.position.set(
+      cutaway.cutWorldX + 0.004 + cavityW * 0.5,
+      0.1,
+      cutaway.cutWorldZ + 0.004 + cavityD * 0.5
+    );
     bedrockFloor.receiveShadow = !isSoftwareGl;
     root.add(bedrockFloor);
 
-    // Subtle architectural hairline ghost outline of the removed SE corner footprint
+    // 4. L-Shaped Bottom Cap covering ONLY the intact 3 quadrants (zero overlap with SE bedrockFloor!)
+    const botGeo = new THREE.BufferGeometry();
+    botGeo.setAttribute('position', new THREE.BufferAttribute(cutaway.cutBottomPositions, 3));
+    botGeo.setAttribute('normal', new THREE.BufferAttribute(cutaway.cutBottomNormals, 3));
+    botGeo.setAttribute('uv', new THREE.BufferAttribute(cutaway.cutBottomUvs, 2));
+    root.add(
+      new THREE.Mesh(
+        botGeo,
+        new THREE.MeshStandardMaterial({
+          color: 0x262628,
+          roughness: 0.9,
+          metalness: 0.1,
+          polygonOffset: true,
+          polygonOffsetFactor: 2,
+          polygonOffsetUnits: 2,
+        })
+      )
+    );
+
+    // Crisp horizontal datum-break accent line along the cutaway interior walls at y = baseThickness
+    const datumPts = [
+      new THREE.Vector3(cutaway.cutWorldX + 0.014, solidMesh.baseThickness, half),
+      new THREE.Vector3(cutaway.cutWorldX + 0.014, solidMesh.baseThickness, cutaway.cutWorldZ + 0.014),
+      new THREE.Vector3(half, solidMesh.baseThickness, cutaway.cutWorldZ + 0.014),
+    ];
+    const datumLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(datumPts),
+      new THREE.LineBasicMaterial({ color: 0xf8fafc, transparent: true, opacity: 0.82 })
+    );
+    datumLine.renderOrder = 5;
+    root.add(datumLine);
+
+    // Subtle hairline outline of the removed SE corner footprint
     const ghostTopEdges: THREE.Vector3[] = [
       new THREE.Vector3(cutaway.cutWorldX, solidMesh.groundHeightAt(cutaway.cutWorldX, half), half),
       new THREE.Vector3(half, solidMesh.groundHeightAt(half, half), half),
       new THREE.Vector3(half, solidMesh.groundHeightAt(half, cutaway.cutWorldZ), cutaway.cutWorldZ),
     ];
-    const ghostLine = new THREE.Line(
-      new THREE.BufferGeometry().setFromPoints(ghostTopEdges),
-      new THREE.LineBasicMaterial({ color: 0x475569, transparent: true, opacity: 0.42 })
-    );
-    root.add(ghostLine);
-
-    // Vertical corner wireframe guide post at SE corner (+half, +half)
-    const seTopY = solidMesh.groundHeightAt(half, half);
-    const cornerPost = new THREE.Line(
-      new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(half, 0.2, half),
-        new THREE.Vector3(half, seTopY, half),
-      ]),
-      new THREE.LineBasicMaterial({ color: 0x475569, transparent: true, opacity: 0.38 })
-    );
-    root.add(cornerPost);
-
-    // 4. Watertight bottom cap
-    const botGeo = new THREE.BufferGeometry();
-    botGeo.setAttribute('position', new THREE.BufferAttribute(solidMesh.bottomPositions, 3));
-    botGeo.setAttribute('normal', new THREE.BufferAttribute(solidMesh.bottomNormals, 3));
-    botGeo.setAttribute('uv', new THREE.BufferAttribute(solidMesh.bottomUvs, 2));
     root.add(
-      new THREE.Mesh(
-        botGeo,
-        new THREE.MeshStandardMaterial({ color: 0x262628, roughness: 0.9, metalness: 0.1 })
+      new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(ghostTopEdges),
+        new THREE.LineBasicMaterial({ color: 0x475569, transparent: true, opacity: 0.42 })
       )
     );
 
-    // 5. Exposed 3D Subsurface Formations inside the open SE Cutaway!
+    const seTopY = solidMesh.groundHeightAt(half, half);
+    root.add(
+      new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(half, 0.2, half),
+          new THREE.Vector3(half, seTopY, half),
+        ]),
+        new THREE.LineBasicMaterial({ color: 0x475569, transparent: true, opacity: 0.38 })
+      )
+    );
+
+    // 5. Exposed 3D Subsurface Formations inside the open SE Cutaway
     if (visibility.minerals && composition.minerals.length > 0) {
       root.add(buildMineralDepositsGroup(solidMesh, composition, 'cutaway', cutaway.cutWorldX, cutaway.cutWorldZ));
     }
@@ -1171,6 +1346,14 @@ export function buildComposedTerrainAssembly(params: {
       root.add(wireMesh);
     }
   } else if (mode === 'solid') {
+    const outerStrataTex = buildDynamicStrataTexture(
+      solidMesh,
+      composition,
+      visibility,
+      maxAnisotropy,
+      (u) => outerWallCoordAtU(u, solidMesh.worldSize)
+    );
+
     const fullTopGeo = createFullTopGeo();
     const topMesh = new THREE.Mesh(
       fullTopGeo,
@@ -1192,7 +1375,7 @@ export function buildComposedTerrainAssembly(params: {
     const wallMesh = new THREE.Mesh(
       wallGeo,
       new THREE.MeshStandardMaterial({
-        map: strataTex,
+        map: outerStrataTex,
         roughness: 0.86,
         metalness: 0.06,
       })
@@ -1212,19 +1395,24 @@ export function buildComposedTerrainAssembly(params: {
       )
     );
 
+    // Conforming perimeter water-table collar line following evaluateWaterTableY (no flat box!)
     if (visibility.groundwater && composition.hasGroundwater) {
-      const wtY = solidMesh.baseThickness * composition.groundwater.waterTablePlinthFrac;
-      const ringGeo = new THREE.BoxGeometry(solidMesh.worldSize + 0.04, 0.045, solidMesh.worldSize + 0.04);
-      const ringMat = new THREE.MeshStandardMaterial({
-        color: 0x38bdf8,
-        emissive: 0x0284c7,
-        emissiveIntensity: 0.45,
-        roughness: 0.25,
-        metalness: 0.15,
-      });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
-      ring.position.y = wtY;
-      root.add(ring);
+      const collarPts: THREE.Vector3[] = [];
+      const perimSteps = 64;
+      for (let i = 0; i <= perimSteps; i++) {
+        const u = i / perimSteps;
+        const { x: wx, z: wz } = outerWallCoordAtU(u, solidMesh.worldSize);
+        const wy = evaluateWaterTableY(wx, wz, solidMesh, composition);
+        const ox = Math.abs(wx) >= half - 1e-4 ? Math.sign(wx) * (half + 0.016) : wx;
+        const oz = Math.abs(wz) >= half - 1e-4 ? Math.sign(wz) * (half + 0.016) : wz;
+        collarPts.push(new THREE.Vector3(ox, wy, oz));
+      }
+      const collarLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(collarPts),
+        new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.95 })
+      );
+      collarLine.renderOrder = 5;
+      root.add(collarLine);
     }
 
     if (showWireframe) {
@@ -1242,7 +1430,6 @@ export function buildComposedTerrainAssembly(params: {
       root.add(wireMesh);
     }
   } else if (mode === 'xray') {
-    strataTex.dispose();
     const fullTopGeo = createFullTopGeo();
     const ghostTop = new THREE.Mesh(
       fullTopGeo,
@@ -1273,8 +1460,12 @@ export function buildComposedTerrainAssembly(params: {
     ghostWire.renderOrder = 7;
     root.add(ghostWire);
 
+    // Explicitly dispose the temporary BoxGeometry passed to EdgesGeometry (zero GPU memory leak!)
+    const tempBoxGeo = new THREE.BoxGeometry(solidMesh.worldSize, solidMesh.baseThickness, solidMesh.worldSize);
+    const edgesGeo = new THREE.EdgesGeometry(tempBoxGeo);
+    tempBoxGeo.dispose();
     const boxEdges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(new THREE.BoxGeometry(solidMesh.worldSize, solidMesh.baseThickness, solidMesh.worldSize)),
+      edgesGeo,
       new THREE.LineBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.42 })
     );
     boxEdges.position.y = solidMesh.baseThickness * 0.5;
@@ -1312,7 +1503,6 @@ export function buildComposedTerrainAssembly(params: {
     }
   } else {
     // EXPLODED STRATIGRAPHIC CAD STACK (4 vertically separated geological strata plates + 4 corner guide rods)
-    strataTex.dispose();
     const fullTopGeo = createFullTopGeo();
 
     // 1. Deep Bedrock Base Plate (y = 0 .. 0.40)
@@ -1327,7 +1517,7 @@ export function buildComposedTerrainAssembly(params: {
     bedrockSlab.position.y = 0.2;
     root.add(bedrockSlab);
 
-    // 2. Mineral Horizon Plate (seated cleanly at y = 0.90 .. 1.50)
+    // 2. Mineral Horizon Plate (seated cleanly at y = 0.88)
     if (visibility.minerals && composition.minerals.length > 0) {
       const mineralPlateGroup = new THREE.Group();
       mineralPlateGroup.position.y = 0.88;
@@ -1355,7 +1545,7 @@ export function buildComposedTerrainAssembly(params: {
       root.add(mineralPlateGroup);
     }
 
-    // 3. Groundwater & Aquifer Hydro-Plate (floating cleanly at y = 1.95 .. 2.75)
+    // 3. Groundwater & Aquifer Hydro-Plate (floating cleanly at y = 1.95)
     if ((visibility.groundwater && composition.hasGroundwater) || (visibility.aquifer && composition.hasAquifer)) {
       const aqBotY = Math.max(0.22, solidMesh.baseThickness * composition.aquifer.bottomPlinthFrac);
       const hydroGroup = new THREE.Group();
@@ -1381,7 +1571,7 @@ export function buildComposedTerrainAssembly(params: {
       root.add(hydroGroup);
     }
 
-    // 4. Sculpted Surface Topography Shell (floating cleanly above hydro-plate: baseThickness 2.15 + 1.30 = 3.45)
+    // 4. Sculpted Surface Topography Shell (lifted +1.30 above schematic plates)
     surfaceLiftY = 1.3;
     const topMesh = new THREE.Mesh(
       fullTopGeo,

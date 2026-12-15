@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { geocodeMaharashtra } from './clients';
 import { MH_DISTRICTS } from './data/mhDistricts';
+import { MAHARASHTRA_POLYGON } from './data/mhGeoAtlas';
 import {
   aspectToCardinal,
   buildFivePointStencil,
@@ -16,6 +17,8 @@ import {
   MH_DISTRICT_BOUNDARIES,
   parsePlaceOrCoords,
   pointInPolygon,
+  pointInRing,
+  resolveDistrict,
   resolveDistrictByPoint,
   type DistrictGeometry,
 } from './geo';
@@ -86,17 +89,29 @@ test('pointInPolygon supports MultiPolygon geometries with interior holes', () =
   assert.equal(pointInPolygon(15, 15, geom), false, 'outside all rings');
 });
 
-test('resolveDistrictByPoint accurately resolves all 22 ground-truth Maharashtra district points', () => {
+test('resolveDistrict accurately resolves all required regression points and 36+ towns across every Maharashtra district', () => {
+  // Coordinates verified against OpenStreetMap / Census of India Local Government Directory (LGD)
+  // covering all 6 Maharashtra administrative divisions (Konkan, Pune, Nashik, Chhatrapati Sambhajinagar, Amravati, Nagpur).
   const cases: Array<[string, number, number, string]> = [
-    ['Lonavala', 18.7546, 73.4062, 'pune'],
-    ['Waksai (prompt)', 18.7889, 73.471, 'pune'],
+    // Phase 1 required regression points (previously misclassified by centroid-Voronoi)
     ['Waksai (Nominatim)', 18.76363, 73.45275, 'pune'],
+    ['Waksai (prompt)', 18.7889, 73.471, 'pune'],
+    ['Lonavala', 18.7546, 73.4062, 'pune'],
+    ['Khandala', 18.7586, 73.3749, 'pune'],
+    ['Bhimashankar', 19.072, 73.5358, 'pune'],
+    ['Baramati', 18.1517, 74.5768, 'pune'],
+    ['Panvel', 18.9894, 73.1175, 'raigad'],
+    ['Malegaon', 20.5579, 74.5287, 'nashik'],
+    ['Shirdi', 19.7668, 74.476, 'ahilyanagar'],
+    ['Sangamner', 19.5678, 74.2115, 'ahilyanagar'],
+    ['Sironcha', 18.8428, 79.9693, 'gadchiroli'],
+    ['Alibag', 18.6414, 72.8722, 'raigad'],
+    ['Dahanu coast', 19.969, 72.728, 'palghar'],
+    ['Salekasa', 21.31, 80.5, 'gondia'],
+    ['Totladoh Dam', 21.66, 79.23, 'nagpur'],
+    // Original 22 ground-truth towns
     ['Pimpri-Chinchwad', 18.6279, 73.8009, 'pune'],
     ['Vashi (Navi Mumbai)', 19.0771, 72.9986, 'thane'],
-    ['Panvel', 18.9894, 73.1175, 'raigad'],
-    ['Alibag', 18.6414, 72.8722, 'raigad'],
-    ['Shirdi', 19.7668, 74.476, 'ahilyanagar'],
-    ['Malegaon', 20.5579, 74.5089, 'nashik'],
     ['Ichalkaranji', 16.691, 74.46, 'kolhapur'],
     ['Chiplun', 17.53, 73.517, 'ratnagiri'],
     ['Ratnagiri city', 16.9902, 73.312, 'ratnagiri'],
@@ -110,21 +125,100 @@ test('resolveDistrictByPoint accurately resolves all 22 ground-truth Maharashtra
     ['Khopoli', 18.785, 73.345, 'raigad'],
     ['Gondia-Tirora', 21.4, 79.95, 'gondia'],
     ['Ghatanji', 20.137, 78.32, 'yavatmal'],
+    // 25+ additional verified towns spanning all remaining districts
+    ['Colaba (Mumbai City)', 18.9067, 72.8147, 'mumbai_city'],
+    ['Andheri (Mumbai Suburban)', 19.1136, 72.8697, 'mumbai_suburban'],
+    ['Vasai', 19.3919, 72.8397, 'palghar'],
+    ['Dapoli', 17.7565, 73.1869, 'ratnagiri'],
+    ['Kankavli', 16.2654, 73.7024, 'sindhudurg'],
+    ['Karad', 17.2894, 74.1818, 'satara'],
+    ['Miraj', 16.8222, 74.6509, 'sangli'],
+    ['Panhala', 16.8114, 74.1078, 'kolhapur'],
+    ['Barshi', 18.2347, 75.6939, 'solapur'],
+    ['Igatpuri', 19.6967, 73.5626, 'nashik'],
+    ['Shirpur', 21.3489, 74.8803, 'dhule'],
+    ['Shahada', 21.5457, 74.4706, 'nandurbar'],
+    ['Amalner', 21.0402, 75.0604, 'jalgaon'],
+    ['Kopargaon', 19.8825, 74.4789, 'ahilyanagar'],
+    ['Paithan', 19.4804, 75.3854, 'chhatrapati_sambhajinagar'],
+    ['Partur', 19.5918, 76.2121, 'jalna'],
+    ['Ambajogai', 18.7336, 76.386, 'beed'],
+    ['Udgir', 18.3943, 77.1126, 'latur'],
+    ['Tuljapur', 18.0124, 76.0706, 'dharashiv'],
+    ['Deglur', 18.5499, 77.5764, 'nanded'],
+    ['Jintur', 19.6164, 76.6881, 'parbhani'],
+    ['Kalamnuri', 19.6754, 77.3267, 'hingoli'],
+    ['Murtijapur', 20.7311, 77.3611, 'akola'],
+    ['Khamgaon', 20.7082, 76.5665, 'buldhana'],
+    ['Karanja Lad', 20.4832, 77.4867, 'washim'],
+    ['Achalpur', 21.2572, 77.5086, 'amravati'],
+    ['Pusad', 19.9104, 77.5686, 'yavatmal'],
+    ['Hinganghat', 20.5506, 78.8411, 'wardha'],
+    ['Ramtek', 21.3944, 79.3266, 'nagpur'],
+    ['Tumsar', 21.3834, 79.7405, 'bhandara'],
+    ['Warora', 20.2286, 79.0022, 'chandrapur'],
+    ['Aheri', 19.4128, 80.0056, 'gadchiroli'],
   ];
 
   for (const [label, lat, lon, expectedId] of cases) {
-    const resolved = resolveDistrictByPoint(lat, lon);
+    const resolved = resolveDistrict(lat, lon);
     assert.ok(resolved, `Expected ${label} (${lat}, ${lon}) to resolve inside Maharashtra`);
-    assert.equal(resolved.method, 'polygon');
     assert.equal(
       resolved.district.id,
       expectedId,
       `${label} (${lat}, ${lon}): expected ${expectedId}, got ${resolved.district.id}`
     );
+    assert.equal(resolveDistrictByPoint(lat, lon)?.district.id, expectedId);
   }
+
+  // Totladoh Dam sits ~0.36 km outside the simplified Nagpur border and resolves via nearest_edge (not centroid)
+  const totladoh = resolveDistrict(21.66, 79.23);
+  assert.ok(totladoh);
+  assert.equal(totladoh.district.id, 'nagpur');
+  assert.equal(totladoh.method, 'nearest_edge');
+  assert.ok(totladoh.distance_km <= 0.75);
 });
 
-test('isPointInMaharashtra strictly rejects all 12 out-of-state neighbouring cities', () => {
+test('resolveDistrict uses nearest-edge fallback for nearshore Konkan coastal features and returns null offshore', () => {
+  // Gateway of India (edge of Mumbai City peninsula)
+  const gateway = resolveDistrict(18.922, 72.8347);
+  assert.ok(gateway);
+  assert.equal(gateway.district.id, 'mumbai_city');
+
+  // ~1.3 km west of Mumbai City coast in Arabian Sea (within 15 km coastal snap)
+  const offshoreMumbai = resolveDistrict(18.922, 72.785);
+  assert.ok(offshoreMumbai);
+  assert.equal(offshoreMumbai.district.id, 'mumbai_city');
+  assert.equal(offshoreMumbai.method, 'nearest_edge');
+  assert.ok(offshoreMumbai.distance_km > 0 && offshoreMumbai.distance_km <= 15);
+
+  // Sindhudurg Fort island (~1 km west of Malvan coast)
+  const sindhudurgFort = resolveDistrict(16.042, 73.459);
+  assert.ok(sindhudurgFort);
+  assert.equal(sindhudurgFort.district.id, 'sindhudurg');
+
+  // Far offshore Arabian Sea points must return null
+  assert.equal(resolveDistrict(18.0, 71.0), null);
+  assert.equal(resolveDistrict(18.6, 72.3), null);
+  assert.equal(resolveDistrict(19.0, 72.0), null);
+});
+
+test('isPointInMaharashtra and MAHARASHTRA_POLYGON agree on required INSIDE and OUTSIDE boundary checks', () => {
+  const insideRequired: Array<[string, number, number]> = [
+    ['Alibag', 18.6414, 72.8722],
+    ['Dahanu coast', 19.969, 72.728],
+    ['Salekasa', 21.31, 80.5],
+    ['Totladoh Dam', 21.66, 79.23],
+  ];
+  for (const [name, lat, lon] of insideRequired) {
+    assert.equal(isPointInMaharashtra(lat, lon), true, `${name} must be inside isPointInMaharashtra`);
+    assert.equal(
+      pointInRing(lon, lat, MAHARASHTRA_POLYGON),
+      true,
+      `${name} must be inside MAHARASHTRA_POLYGON visual outline`
+    );
+  }
+
   const outside: Array<[string, number, number]> = [
     ['Hyderabad', 17.385, 78.487],
     ['Surat', 21.1702, 72.8311],
@@ -137,13 +231,19 @@ test('isPointInMaharashtra strictly rejects all 12 out-of-state neighbouring cit
     ['Burhanpur', 21.31, 76.23],
     ['Adilabad', 19.664, 78.532],
     ['Nipani', 16.4, 74.38],
-    ['Panaji', 15.4909, 73.8278],
+    ['Panaji (Goa)', 15.4909, 73.8278],
+    ['Arabian Sea', 18.0, 71.0],
   ];
 
   for (const [name, lat, lon] of outside) {
     assert.equal(isPointInMaharashtra(lat, lon), false, `${name} (${lat}, ${lon}) must be outside Maharashtra`);
     assert.equal(isWithinMaharashtraBounds(lat, lon), false);
-    assert.equal(resolveDistrictByPoint(lat, lon), null);
+    assert.equal(resolveDistrict(lat, lon), null, `${name} must return null from resolveDistrict`);
+    assert.equal(
+      pointInRing(lon, lat, MAHARASHTRA_POLYGON),
+      false,
+      `${name} must be outside MAHARASHTRA_POLYGON visual outline`
+    );
   }
 });
 
@@ -161,8 +261,40 @@ test('isPointInMaharashtra accepts border-edge towns inside Maharashtra', () => 
 
   for (const [name, lat, lon, expectedId] of inside) {
     assert.equal(isPointInMaharashtra(lat, lon), true, `${name} (${lat}, ${lon}) must be inside Maharashtra`);
-    assert.equal(resolveDistrictByPoint(lat, lon)?.district.id, expectedId);
+    assert.equal(resolveDistrict(lat, lon)?.district.id, expectedId);
   }
+});
+
+test('resolveDistrict performance: 10,000 random lookups across Maharashtra bbox complete under 500 ms', () => {
+  // Deterministic PRNG (Mulberry32) so benchmark is repeatable
+  let seed = 0x5f3759df;
+  const rand = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const count = 10_000;
+  const lats = new Float64Array(count);
+  const lons = new Float64Array(count);
+  for (let i = 0; i < count; i++) {
+    lats[i] = 15.5 + rand() * (22.2 - 15.5);
+    lons[i] = 72.5 + rand() * (81.0 - 72.5);
+  }
+
+  let hits = 0;
+  const t0 = performance.now();
+  for (let i = 0; i < count; i++) {
+    if (resolveDistrict(lats[i], lons[i]) !== null) hits++;
+  }
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(hits > 3000 && hits < 8000, `Unexpected hit ratio across MH bbox: ${hits}/${count}`);
+  assert.ok(
+    elapsedMs < 500,
+    `Expected 10,000 resolveDistrict lookups under 500 ms, took ${elapsedMs.toFixed(1)} ms`
+  );
 });
 
 test('matchDistrictByName uses exact & word-boundary matching and never maps Navi Mumbai to Mumbai City', () => {

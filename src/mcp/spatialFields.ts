@@ -1,4 +1,5 @@
 import type { AreaProfile, LayerId, LiveSpatialGrid, LiveSpatialGridPoint } from '../types/geo';
+import { classifyDistrictAquifer } from './data/aquiferClass';
 import { MH_DISTRICTS } from './data/mhDistricts';
 import {
   isPointInMaharashtra,
@@ -8,7 +9,7 @@ import {
   MH_MINERAL_DEPOSITS,
   MH_WATER_BODIES,
 } from './data/mhGeoAtlas';
-import { MH_SOIL_BY_DISTRICT } from './data/mhSoilByDistrict';
+import { MH_SOIL_BY_DISTRICT, type SoilClassId } from './data/mhSoilByDistrict';
 
 export interface ColorStop {
   t: number; // 0..1
@@ -80,13 +81,26 @@ export function interpolateColorRamp(stops: ColorStop[], tRaw: number): [number,
   return [last.r, last.g, last.b];
 }
 
+export const AQI_EAQI_BREAKPOINTS = [0, 20, 40, 60, 80, 100, 120] as const;
+export const AQI_EAQI_MAX = 120;
+
+/**
+ * Shared European AQI normalization [0..1] used by both 2D map overlay and 3D terrain drape.
+ * Maps official EEA breakpoints [0, 20, 40, 60, 80, 100, 120] linearly onto [0..1].
+ */
+export function normalizeEaqi(eaqi: number): number {
+  if (!Number.isFinite(eaqi)) return 0;
+  return clamp01(eaqi / AQI_EAQI_MAX);
+}
+
 export const AQI_COLOR_STOPS: ColorStop[] = [
-  { t: 0.0, r: 22, g: 163, b: 74, label: 'Good' },
-  { t: 0.22, r: 132, g: 204, b: 22, label: 'Fair' },
-  { t: 0.45, r: 250, g: 204, b: 21, label: 'Mod' },
-  { t: 0.65, r: 249, g: 115, b: 22, label: 'Poor' },
-  { t: 0.84, r: 220, g: 38, b: 38, label: 'V.Poor' },
-  { t: 1.0, r: 147, g: 51, b: 234, label: 'Severe' },
+  { t: 0 / AQI_EAQI_MAX, r: 22, g: 163, b: 74, label: 'Good' },
+  { t: 20 / AQI_EAQI_MAX, r: 80, g: 204, b: 170, label: 'Good' },
+  { t: 40 / AQI_EAQI_MAX, r: 132, g: 204, b: 22, label: 'Fair' },
+  { t: 60 / AQI_EAQI_MAX, r: 250, g: 204, b: 21, label: 'Mod' },
+  { t: 80 / AQI_EAQI_MAX, r: 249, g: 115, b: 22, label: 'Poor' },
+  { t: 100 / AQI_EAQI_MAX, r: 220, g: 38, b: 38, label: 'V.Poor' },
+  { t: 120 / AQI_EAQI_MAX, r: 147, g: 51, b: 234, label: 'Ext.Poor' },
 ];
 
 export const WIND_COLOR_STOPS: ColorStop[] = [
@@ -117,6 +131,14 @@ export const SOIL_COLOR_STOPS: ColorStop[] = [
   { t: 0.45, r: 180, g: 83, b: 9 }, // red lateritic
   { t: 0.78, r: 120, g: 71, b: 36 }, // medium clay loam
   { t: 1.0, r: 68, g: 47, b: 36 }, // deep black cotton vertisol
+];
+
+/** Dedicated separate color ramp for live Open-Meteo 0–1 cm volumetric soil moisture (m³/m³). */
+export const SOIL_MOISTURE_COLOR_STOPS: ColorStop[] = [
+  { t: 0.0, r: 254, g: 243, b: 199 }, // dry (< 0.08 m³/m³)
+  { t: 0.35, r: 125, g: 211, b: 252 }, // low-moderate (~0.16 m³/m³)
+  { t: 0.7, r: 14, g: 165, b: 233 }, // moist (~0.30 m³/m³)
+  { t: 1.0, r: 3, g: 105, b: 161 }, // saturated (~0.45+ m³/m³)
 ];
 
 export const MINERALS_COLOR_STOPS: ColorStop[] = [
@@ -329,40 +351,31 @@ export function bilinearSampleLiveGrid(
   return wSum > 0 ? sum / wSum : null;
 }
 
-/** Precomputed real hydrogeological productivity scores per Maharashtra district (CGWB / GSDA aquifer atlas). */
-const DISTRICT_AQUIFER_SCORE: Record<string, number> = Object.fromEntries(
-  MH_DISTRICTS.map((d) => {
-    const aq = d.aquifer.toLowerCase();
-    let score = 0.42; // Jointed/Fractured Deccan Basalt
-    if (aq.includes('alluvium') || aq.includes('alluvial')) {
-      score = aq.includes('saline') ? 0.58 : 0.86; // High-yield Quaternary Tapi/Purna alluvium
-    } else if (aq.includes('laterite') || aq.includes('lateritic')) {
-      score = 0.78; // Porous high-recharge Konkan/Sahyadri laterite
-    } else if (aq.includes('gondwana') || aq.includes('sandstone') || aq.includes('limestone')) {
-      score = 0.74; // Confined Gondwana sandstone / Vindhyan karst
-    } else if (aq.includes('crystalline') || aq.includes('gneiss') || aq.includes('metamorphic')) {
-      score = 0.34; // Low-porosity weathered Archaean crystalline gneiss
-    } else if (d.agro_zone.toLowerCase().includes('scarcity')) {
-      score = 0.24; // Drought-prone scarcity zone basalt
-    }
-    return [d.id, score];
-  })
+/**
+ * Precomputed hydrogeological productivity index per Maharashtra district,
+ * derived strictly from the shared `classifyDistrictAquifer()` table used by both 2D and 3D views.
+ */
+export const DISTRICT_AQUIFER_SCORE: Record<string, number> = Object.fromEntries(
+  MH_DISTRICTS.map((d) => [d.id, classifyDistrictAquifer(d.aquifer, d.agro_zone).score])
 );
 
-/** Precomputed real soil clay-index [0..1] per Maharashtra district (NBSS&LUP / ICAR). */
-const DISTRICT_SOIL_INDEX: Record<string, number> = Object.fromEntries(
+const SOIL_CLASS_INDEX_MAP: Record<SoilClassId, number> = {
+  north_konkan_coastal: 0.14,
+  eastern_red_yellow: 0.34,
+  konkan_lateritic: 0.44,
+  sahyadri_loam: 0.56,
+  medium_black_regur: 0.74,
+  deep_black_vertisol: 0.94,
+};
+
+/**
+ * Precomputed NBSS&LUP soil taxonomy index [0..1] per Maharashtra district,
+ * matched strictly by stable `SoilClassId` (never by substring matching on labels).
+ */
+export const DISTRICT_SOIL_INDEX: Record<string, number> = Object.fromEntries(
   MH_DISTRICTS.map((d) => {
     const soil = MH_SOIL_BY_DISTRICT[d.id];
-    const clay = soil?.clay_pct ?? 38;
-    const cls = (soil?.inferred_class ?? '').toLowerCase();
-    // Map cleanly across SOIL_COLOR_STOPS: coastal alluvial (~0.12), lateritic (~0.45), medium regur (~0.72), deep black vertisol (~0.94)
-    let idx = clamp01((clay - 24) / 32);
-    if (cls.includes('coastal alluvial')) idx = 0.14;
-    else if (cls.includes('lateritic')) idx = 0.44;
-    else if (cls.includes('red-yellow')) idx = 0.34;
-    else if (cls.includes('sahyadri') || cls.includes('hill')) idx = 0.56;
-    else if (cls.includes('medium black')) idx = 0.74;
-    else if (cls.includes('deep black')) idx = 0.94;
+    const idx = soil ? SOIL_CLASS_INDEX_MAP[soil.id] : 0.6;
     return [d.id, idx];
   })
 );
@@ -402,9 +415,9 @@ function idwAcross36Districts(lat: number, lon: number, valueForId: (id: string)
 }
 
 /**
- * Sample REAL regional AQI field at (lat, lon).
- * Uses exact bilinear interpolation of the live 4×4 Open-Meteo CAMS Air Quality grid when loaded,
- * plus real mapped OSM highway/industrial emitters and forest sinks from profile.markers.
+ * Sample regional AQI field at (lat, lon).
+ * Uses exact bilinear interpolation of the live 4×4 Open-Meteo CAMS Air Quality grid (~0.4° / ~45 km)
+ * when loaded, falling back to the site's CAMS reading without fabricated local highway/forest plumes.
  */
 export function sampleAqiField(
   lat: number,
@@ -419,32 +432,20 @@ export function sampleAqiField(
       : null;
 
   const baseEaqi = liveEaqi ?? profile.layers.aqi.value?.eaqi ?? 65;
-
-  // Real local OSM emitter/sink contribution around the active site
-  let localDelta = 0;
-  for (const m of profile.markers) {
-    if (m.layer === 'infra' && (m.category === 'highway' || m.category === 'industrial')) {
-      const d2 = distSqKm(lat, lon, m.lat, m.lon);
-      localDelta += 10 * Math.exp(-d2 / 6.5);
-    } else if (m.layer === 'forest') {
-      const d2 = distSqKm(lat, lon, m.lat, m.lon);
-      localDelta -= 8 * Math.exp(-d2 / 7.5);
-    }
-  }
-
-  return Math.max(8, Math.min(200, baseEaqi + localDelta));
+  return Math.max(0, Math.min(200, baseEaqi));
 }
 
 /**
- * Sample REAL 2D meteorological wind velocity vector at (lat, lon).
+ * Sample 2D meteorological 10m wind velocity vector at (lat, lon).
  * Uses exact bilinear vector (u, v) and gust interpolation from the live 4×4 Open-Meteo 10m wind grid
- * when loaded, falling back to the real live site wind telemetry (zero synthetic noise curls!).
+ * when loaded, falling back to the live site 10m wind telemetry.
+ * Pure Open-Meteo speeds with zero synthetic traveling sine gust waves (invariant to `timeSec`).
  */
 export function sampleWindVector(
   lat: number,
   lon: number,
   profile: AreaProfile,
-  timeSec: number,
+  _timeSec: number,
   _zoom = 12,
   liveGrid?: LiveSpatialGrid | null
 ): { vx: number; vy: number; speedKmh: number; gustFactor: number } {
@@ -472,25 +473,17 @@ export function sampleWindVector(
     const rad = (((dirDeg + 180) % 360) * Math.PI) / 180;
     vx = Math.sin(rad) * speed10;
     vy = -Math.cos(rad) * speed10;
-    gusts10 = profile.layers.wind.value?.gusts_10m_kmh ?? speed10 * 1.4;
+    gusts10 = profile.layers.wind.value?.gusts_10m_kmh ?? speed10;
   }
 
   const baseSpeed = Math.hypot(vx, vy);
-  const effGust = Math.max(baseSpeed, gusts10 ?? baseSpeed * 1.35);
-  const angle = Math.atan2(vx, -vy);
-
-  // Subtle physical gust pulse traveling downwind along the real wind direction
-  const phase = lon * 16 * Math.sin(angle) + lat * 16 * Math.cos(angle) - timeSec * 1.35;
-  const gustWave = 0.5 + 0.5 * Math.sin(phase);
-  const gustSpread = clamp01((effGust - baseSpeed) / 14);
-  const gustFactor = clamp01(gustWave * (0.25 + 0.75 * gustSpread));
-  const localSpeed = baseSpeed + (effGust - baseSpeed) * gustFactor * 0.55;
-  const scale = baseSpeed > 0.05 ? localSpeed / baseSpeed : 1;
+  const effGust = Math.max(baseSpeed, gusts10 ?? baseSpeed);
+  const gustFactor = clamp01((effGust - baseSpeed) / 14);
 
   return {
-    vx: vx * scale,
-    vy: vy * scale,
-    speedKmh: localSpeed,
+    vx,
+    vy,
+    speedKmh: baseSpeed,
     gustFactor,
   };
 }
@@ -523,34 +516,81 @@ export function sampleRainfallField(
     anchored = idwNormal + (liveAnnual - siteIdw) * blend;
   }
 
-  // Incorporate real live Open-Meteo precipitation signal if raining right now
-  if (liveGrid?.layer === 'rainfall') {
-    const livePrecip = bilinearSampleLiveGrid(liveGrid, lat, lon, (pt) => pt.precipitation_mm);
-    if (livePrecip !== null && livePrecip > 0) {
-      anchored += Math.min(800, livePrecip * 120);
-    }
-  }
-
+  // Keep annual climatology strictly in mm/yr; instantaneous live precipitation (precip_mm_per_hr)
+  // is sampled separately via sampleLivePrecipMmPerHr() so mm/hr is never mixed into annual mm/yr.
+  void liveGrid;
   return Math.max(350, Math.min(3800, anchored));
 }
 
+/** Sample instantaneous live precipitation rate in mm/hr from an Open-Meteo spatial grid. */
+export function sampleLivePrecipMmPerHr(
+  lat: number,
+  lon: number,
+  liveGrid?: LiveSpatialGrid | null
+): number | null {
+  if (liveGrid?.layer !== 'rainfall') return null;
+  return bilinearSampleLiveGrid(liveGrid, lat, lon, (pt) => pt.precip_mm_per_hr);
+}
+
 /**
- * Sample REAL terrestrial scalar field [0..1] clipped strictly to Maharashtra's real boundary polygon!
- * Returns `null` outside Maharashtra (including the entire Arabian Sea — ZERO ocean bleed!).
+ * Sample live Open-Meteo 0–1 cm soil moisture (m³/m³) separately from soil taxonomy.
+ * Returns `null` outside Maharashtra or when live soil moisture data is unavailable.
+ */
+export function sampleSoilMoistureField(
+  lat: number,
+  lon: number,
+  profile: AreaProfile,
+  liveGrid?: LiveSpatialGrid | null
+): number | null {
+  if (!isPointInMaharashtra(lat, lon)) return null;
+  if (liveGrid?.layer === 'soil') {
+    const sm = bilinearSampleLiveGrid(liveGrid, lat, lon, (pt) => pt.soil_moisture);
+    if (sm !== null) return Math.max(0, Math.min(0.6, sm));
+  }
+  const siteMoisture = profile.layers.soil.value?.moisture_m3_m3;
+  if (typeof siteMoisture === 'number' && Number.isFinite(siteMoisture)) {
+    return Math.max(0, Math.min(0.6, siteMoisture));
+  }
+  return null;
+}
+
+/** Ray-casting point-in-polygon check for real OSM closed [lat, lon] forest polygons. */
+function isPointInLatLonPolygon(
+  lat: number,
+  lon: number,
+  ring: ReadonlyArray<readonly [number, number]>
+): boolean {
+  if (ring.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const yi = ring[i][0];
+    const xi = ring[i][1];
+    const yj = ring[j][0];
+    const xj = ring[j][1];
+    const intersect =
+      yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Sample terrestrial scalar field [0..1] clipped strictly to Maharashtra's real boundary polygon.
+ * Returns `null` outside Maharashtra (zero ocean bleed) and `null` for forest outside real OSM polygons.
  */
 export function sampleRealTerrestrialField(
   layer: Exclude<LayerId, 'aqi' | 'wind' | 'rainfall' | 'infra' | 'surface_water'>,
   lat: number,
   lon: number,
   profile: AreaProfile,
-  liveGrid?: LiveSpatialGrid | null
+  _liveGrid?: LiveSpatialGrid | null
 ): number | null {
   if (!isPointInMaharashtra(lat, lon)) {
     return null;
   }
 
   if (layer === 'minerals') {
-    // 100% Real Georeferenced DGM / IBM / GSI Mineral Deposit Footprints — ZERO synthetic sine waves!
+    // Documented DGM / IBM / GSI deposit locations with approximate footprint radii.
     // Baseline 0.05 = Deccan Trap Basalt host rock (no major metallic belt).
     let maxIntensity = 0.05;
     for (const dep of MH_MINERAL_DEPOSITS) {
@@ -566,8 +606,8 @@ export function sampleRealTerrestrialField(
   }
 
   if (layer === 'groundwater') {
-    // Real 36-District CGWB/GSDA Aquifer Productivity + Real Maharashtra Rivers & Reservoirs recharge
-    const baseAq = idwAcross36Districts(lat, lon, (id) => DISTRICT_AQUIFER_SCORE[id] ?? 0.42);
+    // 36-District CGWB/GSDA Aquifer Classification Index (IDW) + WRD Rivers & Reservoirs recharge proximity
+    const baseAq = idwAcross36Districts(lat, lon, (id) => DISTRICT_AQUIFER_SCORE[id] ?? 0.44);
     const riverDist2 = minRiverDistSqKm(lat, lon);
     const riverBoost = 0.24 * Math.exp(-riverDist2 / (18 * 18));
 
@@ -589,59 +629,40 @@ export function sampleRealTerrestrialField(
   }
 
   if (layer === 'soil') {
-    // Real 36-District NBSS&LUP Soil Taxonomy (Clay%/Laterite/Black Vertisol) + Live Open-Meteo Soil Moisture
-    let soilIdx = idwAcross36Districts(lat, lon, (id) => DISTRICT_SOIL_INDEX[id] ?? 0.6);
-    if (liveGrid?.layer === 'soil') {
-      const sm = bilinearSampleLiveGrid(liveGrid, lat, lon, (pt) => pt.soil_moisture);
-      if (sm !== null) {
-        // Real soil moisture (typically 0.05..0.45 m³/m³) shifts dark moisture tone cleanly
-        const moistShift = (clamp01(sm / 0.42) - 0.4) * 0.18;
-        soilIdx = clamp01(soilIdx + moistShift);
-      }
-    }
-    return soilIdx;
+    // 100% deterministic 36-district NBSS&LUP soil taxonomy (IDW); never mutated by live soil moisture.
+    // Live Open-Meteo 0–1 cm soil moisture is rendered as a separate toggleable channel via sampleSoilMoistureField().
+    return idwAcross36Districts(lat, lon, (id) => DISTRICT_SOIL_INDEX[id] ?? 0.6);
   }
 
   if (layer === 'crops') {
-    // Real Agro-Climatic Productivity from real 36-district rainfall + soil fertility + river/dam irrigation
+    // Derived heuristic agro-climatic index from IMD district rainfall normals, NBSS&LUP soil & river proximity
     const rainMm = idwAcross36Districts(lat, lon, (id) => MH_DISTRICT_RAINFALL_MM[id] ?? 950);
     const soilClay = idwAcross36Districts(lat, lon, (id) => DISTRICT_SOIL_INDEX[id] ?? 0.6);
     const riverDist2 = minRiverDistSqKm(lat, lon);
     const irrigBoost = 0.26 * Math.exp(-riverDist2 / (22 * 22));
-    // Optimal agricultural rainfall peaks around 900–2200 mm (moderate-high monsoon + fertile vertisol/loam)
     const rainSuit = clamp01((rainMm - 420) / 1450);
-    let score = 0.22 + rainSuit * 0.36 + soilClay * 0.22 + irrigBoost;
-    if (liveGrid?.layer === 'soil') {
-      const sm = bilinearSampleLiveGrid(liveGrid, lat, lon, (pt) => pt.soil_moisture);
-      if (sm !== null) score += (clamp01(sm / 0.40) - 0.35) * 0.14;
-    }
+    const score = 0.22 + rainSuit * 0.36 + soilClay * 0.22 + irrigBoost;
     return clamp01(score);
   }
 
-  // forest: Real Maharashtra Tiger Reserves, National Parks & Wildlife Sanctuaries + real live OSM forests
-  let canopy = 0.06;
-  for (const fr of MH_FOREST_RESERVES) {
-    const d2 = distSqKm(lat, lon, fr.lat, fr.lon);
-    const r2 = fr.radiusKm * fr.radiusKm;
-    if (d2 > r2 * 4.5) continue;
-    const peak = fr.kind === 'Tiger Reserve' || fr.kind === 'National Park' ? 0.96 : 0.78;
-    canopy = Math.max(canopy, peak * Math.exp(-d2 / (r2 * 1.05)));
-  }
-  // Western Ghats / Sahyadri ridge belt (real high-rainfall escarpment lon ~73.45..73.85, lat 15.8..19.6)
-  if (lat >= 15.8 && lat <= 19.6) {
-    const ghatLon = 73.62 + (18.0 - lat) * 0.08;
-    const ghatDistKm = Math.abs(lon - ghatLon) * 105.2;
-    if (ghatDistKm < 28) {
-      canopy = Math.max(canopy, 0.52 * Math.exp(-(ghatDistKm * ghatDistKm) / (18 * 18)));
+  // forest: ONLY real closed OSM forest/park/protected_area polygons (no synthetic circular Gaussian blobs or Ghats strip!)
+  const forestFeatures = profile.layers.forest.value?.features ?? [];
+  for (const f of forestFeatures) {
+    if (f.geometry && f.geometry.length >= 3 && isPointInLatLonPolygon(lat, lon, f.geometry)) {
+      return f.category === 'protected_area' ? 0.95 : 0.82;
     }
   }
   for (const m of profile.markers) {
-    if (m.layer === 'forest') {
-      const d2 = distSqKm(lat, lon, m.lat, m.lon);
-      canopy = Math.max(canopy, 0.72 * Math.exp(-d2 / 12));
+    if (
+      m.layer === 'forest' &&
+      m.geometry &&
+      m.geometry.length >= 3 &&
+      isPointInLatLonPolygon(lat, lon, m.geometry)
+    ) {
+      return m.category === 'protected_area' ? 0.95 : 0.82;
     }
   }
-  return clamp01(canopy);
+  return null;
 }
 
 /**
@@ -670,120 +691,226 @@ export function getLayerLegendScale(
       const v = profile.layers.aqi.value;
       const isLive = liveGrid?.layer === 'aqi' && liveGrid.live;
       return {
-        title: `Live AQI Dispersion Grid${v?.eaqi !== null && v?.eaqi !== undefined ? ` · ${v.eaqi} ${v.status_label}` : ''}`,
+        title: `Modeled CAMS AQI Grid${v?.eaqi !== null && v?.eaqi !== undefined ? ` · ${v.eaqi} ${v.status_label}` : ''}`,
         unit: 'EAQI',
         cssGradient:
-          'linear-gradient(90deg, #16a34a 0%, #84cc16 22%, #facc15 45%, #f97316 65%, #dc2626 84%, #9333ea 100%)',
-        ticks: ['20 Good', '50 Fair', '75 Mod', '100 Poor', '150+'],
-        description: 'Bilinear CAMS European AQI surface with live PM2.5 particulate drift',
+          'linear-gradient(90deg, #16a34a 0%, #50ccaa 16.7%, #84cc16 33.3%, #facc15 50%, #f97316 66.7%, #dc2626 83.3%, #9333ea 100%)',
+        ticks: ['0 Good', '20', '40 Fair', '60 Mod', '80 Poor', '100 V.Poor', '120+'],
+        description: 'CAMS Global ~0.4° (~45 km); local variation not resolved.',
         dataSource: isLive
           ? liveGrid.source
-          : 'Open-Meteo CAMS Air Quality (live telemetry)',
+          : 'Open-Meteo CAMS Air Quality (modeled ~45 km grid)',
       };
     }
     case 'wind': {
       const v = profile.layers.wind.value;
       const isLive = liveGrid?.layer === 'wind' && liveGrid.live;
       return {
-        title: `Live 10m Wind Vectors${v?.speed_10m_kmh != null ? ` · ${v.speed_10m_kmh} km/h (gusts ${v.gusts_10m_kmh ?? '—'})` : ''}`,
+        title: `Open-Meteo 10m Wind${v?.speed_10m_kmh != null ? ` · ${v.speed_10m_kmh} km/h (gusts ${v.gusts_10m_kmh ?? '—'} km/h)` : ''}`,
         unit: 'km/h',
         cssGradient:
           'linear-gradient(90deg, #38bdf8 0%, #0284c7 35%, #0d9488 68%, #f59e0b 88%, #e11d48 100%)',
-        ticks: ['0 Calm', '10 Breeze', '20 Brisk', '30 Gust', '40+'],
-        description: 'Real-time multi-point 10m wind vector streamlines & Beaufort barbs',
+        ticks: ['0 Calm', '10 Breeze', '20 Brisk', '30 Gust', '40+ km/h'],
+        description: 'Bilinear 10m wind streamlines & barbs in km/h (NASA POWER 30-yr mean also in km/h)',
         dataSource: isLive
           ? liveGrid.source
-          : 'Open-Meteo ECMWF/GFS 10m Wind (live telemetry)',
+          : 'Open-Meteo 10m Wind + NASA POWER Climatology (km/h)',
       };
     }
     case 'rainfall': {
       const v = profile.layers.rainfall.value;
       const isLive = liveGrid?.layer === 'rainfall' && liveGrid.live;
       return {
-        title: `Maharashtra Monsoon & Live Rain${v ? ` · ${v.annual_mm} mm/yr` : ''}`,
+        title: `IMD 1971–2020 (50-yr) District Rainfall${v ? ` · ${v.annual_mm} mm/yr` : ''}`,
         unit: 'mm/yr',
         cssGradient:
           'linear-gradient(90deg, #dbeafe 0%, #60a5fa 30%, #2563eb 60%, #1e40af 85%, #4f46e5 100%)',
         ticks: ['500', '1000', '1800', '2600', '3400+ mm'],
-        description: 'Real 36-district IMD 30-yr rainfall normals + NASA POWER + live precipitation',
+        description:
+          'IMD 1971–2020 (50-yr) district LPA · district-scale interpolation (IDW); live mm/h shown separately',
         dataSource: isLive
           ? liveGrid.source
-          : 'IMD 36-District Normals + NASA POWER Climatology',
+          : 'IMD 1971–2020 (50-yr) District LPA + NASA POWER Climatology',
       };
     }
     case 'groundwater':
       return {
-        title: 'Maharashtra Aquifer Formations',
-        unit: 'Aquifer',
+        title: 'Aquifer Classification (No live telemetry)',
+        unit: 'Index',
         cssGradient:
           'linear-gradient(90deg, #ccfbf1 0%, #2dd4bf 45%, #0d9488 80%, #115e59 100%)',
-        ticks: ['Scarcity Basalt', 'Fractured', 'Gondwana/Laterite', 'Alluvial'],
-        description: '36-district CGWB/GSDA hydrogeological aquifers + river basin recharge (land-clipped)',
-        dataSource: 'CGWB / GSDA 36-District Hydrogeological Atlas + WRD Rivers',
+        ticks: ['Scarcity', 'Basalt/Saline', 'Gondwana/Laterite', 'Fresh Alluvial'],
+        description:
+          'No live well telemetry · 36-district CGWB/GSDA aquifer index · district-scale interpolation (IDW)',
+        dataSource: 'CGWB / GSDA 36-District Aquifer Atlas (no live well telemetry)',
       };
     case 'minerals':
       return {
-        title: 'Maharashtra Mineral Belts & Deposits',
+        title: 'District Mineral Belts & Deposit Sites',
         unit: 'Belt',
         cssGradient:
           'linear-gradient(90deg, #e2e0d8 0%, #fbbf24 38%, #d97706 72%, #9a3412 100%)',
         ticks: ['Basalt Host', 'Minor Occur.', 'Mineral Belt', 'Core Deposit'],
-        description: 'Georeferenced DGM/IBM/GSI coalfields, iron ore, manganese, bauxite & limestone sites',
-        dataSource: `DGM Maharashtra / IBM / GSI Atlas (${MH_MINERAL_DEPOSITS.length} documented deposits)`,
+        description:
+          'Cited DGM/IBM/GSI deposit locations with approximate footprint radii (district-scale reference)',
+        dataSource: `DGM Maharashtra / IBM / GSI Atlas (${MH_MINERAL_DEPOSITS.length} cited sites)`,
       };
     case 'soil': {
       const isLive = liveGrid?.layer === 'soil' && liveGrid.live;
       return {
-        title: 'Maharashtra Soil Taxonomy & Moisture',
+        title: 'NBSS&LUP District Soil Taxonomy',
         unit: 'Class',
         cssGradient:
           'linear-gradient(90deg, #d9a05b 0%, #b45309 45%, #784724 78%, #442f24 100%)',
         ticks: ['Coastal Alluv.', 'Lateritic', 'Medium Regur', 'Black Vertisol'],
-        description: '36-district NBSS&LUP soil taxonomy blended with live Open-Meteo 0–7cm moisture',
+        description:
+          '36-district NBSS&LUP taxonomy · district-scale interpolation (IDW); toggle Soil Moisture separately',
         dataSource: isLive
-          ? liveGrid.source
-          : 'NBSS&LUP / ICAR 36-District Soil Atlas (land-clipped)',
+          ? 'NBSS&LUP 36-District Taxonomy (IDW) + Optional Open-Meteo 0–1 cm Moisture'
+          : 'NBSS&LUP / ICAR 36-District Soil Atlas (district-scale IDW)',
       };
     }
     case 'crops':
       return {
-        title: 'Agro-Climatic Zones & Irrigation',
-        unit: 'Index',
+        title: 'Inferred Agro-Climatic Suitability Index',
+        unit: 'Inferred',
         cssGradient:
           'linear-gradient(90deg, #ecfccb 0%, #a3e635 45%, #65a30d 80%, #3f6212 100%)',
         ticks: ['Scarcity', 'Dryland', 'Assured Zone', 'Irrigated Basin'],
-        description: 'Derived from real IMD rainfall, NBSS&LUP soil class & river irrigation access',
-        dataSource: 'ICAR Agro-Climatic Zones + IMD Rainfall + WRD Basins',
+        description:
+          'Derived heuristic index from IMD district rainfall, NBSS&LUP soil & river proximity (inferred)',
+        dataSource: 'Heuristic index (IMD LPA + NBSS&LUP Soil + WRD Rivers)',
       };
     case 'forest':
       return {
-        title: 'Protected Forests & Tiger Reserves',
-        unit: 'Reserve',
+        title: 'OSM Forest Polygons & Bhuvan LULC',
+        unit: 'Mapped',
         cssGradient:
           'linear-gradient(90deg, #dcfce7 0%, #4ade80 45%, #15803d 80%, #14532d 100%)',
-        ticks: ['Open Land', 'Ghat Forest', 'Sanctuary', 'Tiger Reserve'],
-        description: 'Georeferenced Tiger Reserves, National Parks, Sanctuaries & live OSM woodlands',
-        dataSource: `Maharashtra Forest Dept / FSI (${MH_FOREST_RESERVES.length} reserves) + OSM Overpass`,
+        ticks: ['OSM Wood', 'Park', 'Protected Area', 'Reserve Point'],
+        description:
+          'OSM forest/park polygons & ISRO Bhuvan 1:50K LULC WMS · reserve markers show point locations only',
+        dataSource: `OSM Overpass Polygons + Bhuvan LULC WMS + ${MH_FOREST_RESERVES.length} Reserve Points`,
       };
     case 'surface_water':
       return {
-        title: 'Major Rivers, Dams & Watersheds',
+        title: 'OSM Waterways & WRD River Atlas',
         unit: 'Hydrology',
         cssGradient:
           'linear-gradient(90deg, #e0f2fe 0%, #38bdf8 50%, #0369a1 100%)',
-        ticks: ['Basin', 'Major River', 'Dam / Reservoir'],
-        description: 'Real Godavari, Krishna, Bhima, Tapi, Wardha & Wainganga rivers + WRD reservoirs',
-        dataSource: `WRD Maharashtra (${MH_WATER_BODIES.length} reservoirs, ${MH_MAJOR_RIVERS.length} rivers) + OSM`,
+        ticks: ['Stream / Canal', 'Major River', 'Lake / Reservoir'],
+        description:
+          'OSM mapped waterway geometries (out geom) + WRD major river polylines & reservoir points',
+        dataSource: `OSM Overpass (out geom) + WRD Atlas (${MH_WATER_BODIES.length} reservoirs, ${MH_MAJOR_RIVERS.length} rivers)`,
       };
     case 'infra':
       return {
-        title: 'Live OSM Civic & Transit Network',
-        unit: 'Civic',
+        title: 'OSM Mapped Civic & Highway Geometry',
+        unit: 'OSM',
         cssGradient:
           'linear-gradient(90deg, #e0e7ff 0%, #6366f1 55%, #3730a3 100%)',
-        ticks: ['Local', 'Corridor', 'Primary Hub'],
-        description: 'Real mapped OpenStreetMap highways, railways, hospitals & industrial nodes',
-        dataSource: 'OpenStreetMap Overpass API (live civic & transit telemetry)',
+        ticks: ['Highway', 'Rail / Substation', 'Hospital / Industrial'],
+        description:
+          'OpenStreetMap mapped public highways, railways, hospitals, substations & industrial zones',
+        dataSource: 'OpenStreetMap Overpass API (mapped geometries only)',
       };
   }
 }
+
+/**
+ * Pure fetch deduplicator + bounded cache for viewport spatial grid requests.
+ * Always clears activeKey in `finally` so aborted, non-OK, or rejected fetches
+ * never permanently wedge subsequent retries for the same quantized viewport.
+ */
+export class SpatialGridFetchGuard {
+  private readonly cache = new Map<string, LiveSpatialGrid>();
+  private readonly maxCacheEntries: number;
+  private activeKey = '';
+  private controller: AbortController | null = null;
+  private destroyed = false;
+
+  constructor(maxCacheEntries = 24) {
+    this.maxCacheEntries = maxCacheEntries;
+  }
+
+  getActiveKey(): string {
+    return this.activeKey;
+  }
+
+  getCached(key: string): LiveSpatialGrid | undefined {
+    return this.cache.get(key);
+  }
+
+  request(
+    key: string,
+    fetcher: (signal: AbortSignal) => Promise<LiveSpatialGrid | null>,
+    onResult: (grid: LiveSpatialGrid, fromCache: boolean) => void
+  ): Promise<void> | null {
+    if (this.destroyed) return null;
+
+    const cached = this.cache.get(key);
+    if (cached) {
+      onResult(cached, true);
+      return null;
+    }
+
+    if (this.activeKey === key) {
+      return null;
+    }
+
+    if (this.controller) {
+      this.controller.abort();
+    }
+
+    const controller = new AbortController();
+    this.controller = controller;
+    this.activeKey = key;
+
+    let fetchPromise: Promise<LiveSpatialGrid | null>;
+    try {
+      fetchPromise = fetcher(controller.signal);
+    } catch (err) {
+      fetchPromise = Promise.reject(err);
+    }
+
+    return fetchPromise
+      .then((grid) => {
+        if (
+          this.destroyed ||
+          controller.signal.aborted ||
+          !grid ||
+          !Array.isArray(grid.points) ||
+          grid.points.length < 4
+        ) {
+          return;
+        }
+        this.cache.set(key, grid);
+        if (this.cache.size > this.maxCacheEntries) {
+          const oldestKey = this.cache.keys().next().value;
+          if (oldestKey) this.cache.delete(oldestKey);
+        }
+        onResult(grid, false);
+      })
+      .catch(() => {
+        // Ignore aborts / transient network errors; finally clears activeKey so retries work.
+      })
+      .finally(() => {
+        if (this.activeKey === key) {
+          this.activeKey = '';
+        }
+        if (this.controller === controller) {
+          this.controller = null;
+        }
+      });
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    if (this.controller) {
+      this.controller.abort();
+      this.controller = null;
+    }
+    this.activeKey = '';
+  }
+}
+
